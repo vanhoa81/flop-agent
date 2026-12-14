@@ -3,7 +3,7 @@
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
 //    above MAX_OPEN_FEE (default 1.3 FLOP), because a failed open still pays the full fee
-//  - keeps 1 FLOP (RESERVE_FLOP) as gas for the open and for refund calls, or 2.5 x the fee + 0.2 FLOP when that is more
+//  - keeps 1 FLOP (RESERVE_FLOP) as gas for the open and for refund calls, or the open fee + 1.5 x the refund fee + 0.2 FLOP when that is more
 //  - never opens below the 3.5 FLOP minimum escrow
 //  - stops a run once more than BURN_MAX (default 3 FLOP) was lost to failed attempts
 //  - each run looks for up to three miners that recently settled payments on the explorer and only
@@ -135,8 +135,7 @@ const MAX_FEE = parseFlop((process.env.MAX_OPEN_FEE || "1.3").trim()); // highes
 const MIN_ESCROW = parseFlop((process.env.MIN_ESCROW || "3.5").trim()); // the miners' minimum escrow
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
-// FLOP that always stays in the wallet as gas: RESERVE_FLOP (default 1), or 2.5 x the open fee + 0.2 FLOP when that is more
-// (one open fee, then a refund call with a 25% margin, and a little for fee swings of 15-20% within a minute)
+// FLOP that always stays in the wallet as gas: RESERVE_FLOP (default 1), or the open fee + 1.5 x the refund fee + 0.2 FLOP when that is more
 // The SDK refuses to open a channel above a 50x fee multiplier by default (maxFeeMultiplierRaw overrides it).
 // The chain itself caps the multiplier at 100x, so MAX_FEE_MULTIPLIER defaults to 100; MAX_OPEN_FEE still limits the real fee.
 const FEE_SCALE = typeof sdk.FEE_MULTIPLIER_SCALE === "bigint" ? sdk.FEE_MULTIPLIER_SCALE : 10n ** 18n;
@@ -149,8 +148,14 @@ const multOf = async (api) => {
   } catch { return null; }
 };
 const RESERVE_MIN = parseFlop((process.env.RESERVE_FLOP || "1").trim());
+// What a refund call costs (quoted before every open). The reserve must cover the open fee plus RECOVERY_SAFETY (default 1.5) times this.
+// If a refund still costs more than what is left, the escrow stays locked and the recover workflow can run later, when fees are lower.
+let REC_FEE = 0n;
+const SAFETY_X100 = BigInt(Math.round(Number(process.env.RECOVERY_SAFETY || 1.5) * 100));
 const reserveFor = (fee) => {
-  const byFee = ((fee === null ? MAX_FEE : fee) * 5n) / 2n + EXTRA_RESERVE;
+  const open = fee === null ? MAX_FEE : fee;
+  const rec = REC_FEE > open ? REC_FEE : open; // never assume the refund is cheaper than the open
+  const byFee = open + (rec * SAFETY_X100) / 100n + EXTRA_RESERVE;
   return byFee > RESERVE_MIN ? byFee : RESERVE_MIN;
 };
 // Low-balance mode: when the balance is too small for the normal escrow, spend everything except the gas reserve (1 FLOP by default)
@@ -194,6 +199,26 @@ async function freeOf(api, address) {
 
 // The network fee of opening a channel right now, estimated from the runtime for the same call
 // the SDK uses (computeChannel.forceOpen). Returns null when it cannot be read.
+// Fee of the refund calls, quoted with a dummy channel id (the fee depends on the call, not on the id). 0n if it cannot be read.
+// Only the two calls that give the escrow back count: expireForceOpen (no acknowledgement) and timeout (an open channel that ran out).
+// finalize is quoted for the log only: it belongs to a channel that is settling, and it may be much heavier.
+let REC_NOTE = "";
+async function refundFee(api, pair) {
+  let best = 0n;
+  const parts = [];
+  for (const call of ["expireForceOpen", "timeout", "finalize"]) {
+    try {
+      const fn = api.tx.computeChannel && api.tx.computeChannel[call];
+      if (!fn) continue;
+      const f = (await fn("0x" + "00".repeat(32)).paymentInfo(pair)).partialFee.toBigInt();
+      parts.push(`${call} ${fmt(f)}`);
+      if (call !== "finalize" && f > best) best = f;
+    } catch {}
+  }
+  REC_NOTE = parts.join(", ");
+  return best;
+}
+
 async function openFee(api, pair) {
   try {
     const call = api.tx.computeChannel && api.tx.computeChannel.forceOpen;
@@ -559,6 +584,8 @@ async function main() {
   // 1) the fee rule: skip when opening a channel costs more than the limit
   const fee0 = await openFee(api, pair);
   console.log(`network open fee now: ${fee0 === null ? "unknown" : fmt(fee0) + " FLOP"} (limit ${fmt(MAX_FEE)} FLOP)`);
+  REC_FEE = await refundFee(api, pair);
+  console.log(`refund call fee now: ${REC_FEE === 0n ? "unknown (the open fee is used instead)" : fmt(REC_FEE) + " FLOP"} [${REC_NOTE}]; gas reserve: ${fmt(reserveFor(fee0))} FLOP`);
   if (fee0 === null) soft("cannot read the network open fee, so nothing is paid (the fee limit cannot be checked)");
   const feeOk = fee0 <= MAX_FEE;
   if (!feeOk) {
@@ -681,6 +708,7 @@ async function main() {
 
     // the fee changes within minutes: read it again right before opening
     const fee = await openFee(api, pair);
+    REC_FEE = await refundFee(api, pair);
     if (fee === null) soft("cannot read the network open fee, so nothing is paid");
     if (fee > MAX_FEE) soft(`network open fee ${fmt(fee)} FLOP rose above the limit ${fmt(MAX_FEE)} FLOP; skipping`);
 
