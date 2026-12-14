@@ -3,7 +3,7 @@
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
 //    above MAX_OPEN_FEE (default 1.3 FLOP), because a failed open still pays the full fee
-//  - keeps a reserve of 1.5 x that fee (+0.2 FLOP) for the open and for refund calls
+//  - keeps 1 FLOP (RESERVE_FLOP) as gas for the open and for refund calls, or 1.5 x the fee + 0.2 FLOP when that is more
 //  - never opens below the 3.5 FLOP minimum escrow
 //  - stops a run once more than BURN_MAX (default 3 FLOP) was lost to failed attempts
 //  - each run looks for up to three miners that recently settled payments on the explorer and only
@@ -11,7 +11,7 @@
 //  - remembers miners whose paid session failed and skips them for BAD_HOURS (default 6) hours
 //  - re-checks the miner's info-proof right before opening the channel
 //  - a dry run also prints the smallest escrow that miners recently settled
-//  - low-balance mode: when the balance cannot pay the normal 3.5 escrow, it spends everything except exactly 0.2 FLOP
+//  - low-balance mode: when the balance cannot pay the normal 3.5 escrow, it spends everything except the gas reserve
 //  - fails softly (exit 0) unless a channel has an unknown outcome (exit 1)
 import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -135,12 +135,16 @@ const MAX_FEE = parseFlop((process.env.MAX_OPEN_FEE || "1.3").trim()); // highes
 const MIN_ESCROW = parseFlop((process.env.MIN_ESCROW || "3.5").trim()); // the miners' minimum escrow
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
-const reserveFor = (fee) => ((fee === null ? MAX_FEE : fee) * 3n) / 2n + EXTRA_RESERVE; // 1.5 x the open fee + 0.2 FLOP
-// Low-balance mode: when the balance is too small for the normal escrow, spend everything except exactly 0.2 FLOP
+// FLOP that always stays in the wallet as gas: RESERVE_FLOP (default 1), or 1.5 x the open fee + 0.2 FLOP when that is more
+const RESERVE_MIN = parseFlop((process.env.RESERVE_FLOP || "1").trim());
+const reserveFor = (fee) => {
+  const byFee = ((fee === null ? MAX_FEE : fee) * 3n) / 2n + EXTRA_RESERVE;
+  return byFee > RESERVE_MIN ? byFee : RESERVE_MIN;
+};
+// Low-balance mode: when the balance is too small for the normal escrow, spend everything except the gas reserve (1 FLOP by default)
 // By default it starts as soon as the free balance cannot pay the normal escrow plus the fee reserve;
 // set LOW_BALANCE_BELOW (for example 1) to use a fixed limit instead.
 const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALANCE_BELOW.trim()) : null;
-const LOW_RESERVE = parseFlop("0.2");
 const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
@@ -225,14 +229,20 @@ async function selfRecover(pair, channelHex) {
       }
       if (!a.tx.computeChannel || !a.tx.computeChannel[call]) { await a.disconnect(); return "failed"; }
       const free = await freeOf(a, pair.address);
-      if (free < REFUND_FEE_MIN) {
-        console.log(`not enough free FLOP for the refund fee (have ${fmt(free)}, need about ${fmt(REFUND_FEE_MIN)})`);
+      const tx = a.tx.computeChannel[call](id);
+      let need = REFUND_FEE_MIN; // used only when the fee of this call cannot be estimated
+      try {
+        const fee = (await tx.paymentInfo(pair)).partialFee.toBigInt();
+        need = fee + fee / 4n;
+      } catch {}
+      if (free < need) {
+        console.log(`not enough free FLOP for the refund fee (have ${fmt(free)}, need about ${fmt(need)})`);
         await a.disconnect();
         return "failed";
       }
       await Promise.race([
         new Promise((resolve, reject) => {
-          a.tx.computeChannel[call](id).signAndSend(pair, ({ status, dispatchError }) => {
+          tx.signAndSend(pair, ({ status, dispatchError }) => {
             if (dispatchError) {
               let msg = String(dispatchError);
               if (dispatchError.isModule) {
@@ -547,15 +557,15 @@ async function main() {
   const free0 = await freeOf(api, pair.address);
   const lowMode = isLow(free0, fee0);
   const needEscrow = lowMode ? LOW_MIN : normalNeed;
-  const reserve0 = lowMode ? LOW_RESERVE : reserveFor(fee0);
-  if (lowMode) console.log(`LOW-BALANCE MODE: free FLOP is too small for the normal escrow; everything except ${fmt(LOW_RESERVE)} FLOP goes into escrow`);
+  const reserve0 = reserveFor(fee0);
+  if (lowMode) console.log(`LOW-BALANCE MODE: free FLOP is too small for the normal escrow; everything except ${fmt(reserve0)} FLOP goes into escrow`);
   console.log(`free FLOP: ${fmt(free0)} (reserve for fees: ${fmt(reserve0)})`);
   const needTotal = needEscrow + reserve0;
   console.log(`CHECK: free ${fmt(free0)} FLOP; a session needs at least ${fmt(needTotal)} FLOP (escrow ${fmt(needEscrow)} + fee reserve ${fmt(reserve0)}); ${free0 >= needTotal ? "balance is enough" : "short by " + fmt(needTotal - free0) + " FLOP"}`);
   let escrow;
   const shortReasons = [];
   const short = (m) => { if (SEND) soft(m); console.log("CHECK: " + m); shortReasons.push(m); };
-  if (lowMode && fee0 > LOW_RESERVE) short(`low-balance mode: the open fee ${fmt(fee0)} FLOP is above the ${fmt(LOW_RESERVE)} FLOP that stays in the wallet`);
+  if (lowMode && fee0 * 2n > reserve0) short(`low-balance mode: the open fee ${fmt(fee0)} FLOP is more than half of the ${fmt(reserve0)} FLOP that stays in the wallet`);
   if (ALL || lowMode) {
     const spendable = free0 > reserve0 ? free0 - reserve0 : 0n;
     if (spendable < needEscrow) short(`not enough free FLOP to spend (need an escrow of at least ${fmt(needEscrow)} above the fee reserve ${fmt(reserve0)})`);
@@ -677,8 +687,8 @@ async function main() {
     }
     const lowNow = isLow(free, fee);
     const needNow = lowNow ? LOW_MIN : normalNeed;
-    if (lowNow && fee > LOW_RESERVE) soft(`low-balance mode: the open fee ${fmt(fee)} FLOP is above the ${fmt(LOW_RESERVE)} FLOP that stays in the wallet; skipping`);
-    const reserve = lowNow ? LOW_RESERVE : reserveFor(fee);
+    const reserve = reserveFor(fee);
+    if (lowNow && fee * 2n > reserve) soft(`low-balance mode: the open fee ${fmt(fee)} FLOP is more than half of the ${fmt(reserve)} FLOP that stays in the wallet; skipping`);
     let esc = escrow;
     if (ALL || lowNow) {
       esc = free > reserve ? free - reserve : 0n;
