@@ -35,6 +35,7 @@ on:
 permissions:
   contents: read
   issues: write
+  actions: write
 
 # Never let two spend runs overlap (two channels opened at once would lock FLOP twice)
 concurrency:
@@ -111,6 +112,8 @@ jobs:
           AVOID_MINERS: ${{ vars.AVOID_MINERS }}
           RESERVE_FLOP: ${{ vars.RESERVE_FLOP }}
           MAX_FEE_MULTIPLIER: ${{ vars.MAX_FEE_MULTIPLIER }}
+          RECOVERY_SAFETY: ${{ vars.RECOVERY_SAFETY }}
+          MAX_CHAIN_PER_DAY: ${{ vars.MAX_CHAIN_PER_DAY }}
           SLOW_SECONDS: ${{ vars.SLOW_SECONDS }}
           SLOW_DAYS: ${{ vars.SLOW_DAYS }}
           ENDPOINT: ${{ inputs.endpoint }}
@@ -150,11 +153,18 @@ jobs:
 
           if [ "$success" = "1" ]; then
             gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow: $MAX_FLOP). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            # give the faucet's indexer time to see the settled spend, then let the claim agent go
-            sleep 300
             for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
               gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
             done
+            # hand over to the claim agent at once; it keeps polling for up to 10 minutes while the faucet's indexer catches up
+            limit="${MAX_CHAIN_PER_DAY:-30}"
+            since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            today=$(gh issue list --state all --search "in:title \"Testnet spend sent\" created:>=$since" --limit 100 --json number --jq length)
+            if [ "${today:-0}" -gt "$limit" ]; then
+              echo "chain limit reached ($today spends in 24 hours, limit $limit); the claim agent will run on its own schedule"
+            else
+              gh workflow run claim.yml -f send=true -f auto=true -f wait_minutes=10
+            fi
             exit 0
           fi
 
