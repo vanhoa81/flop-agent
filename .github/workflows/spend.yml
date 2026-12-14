@@ -109,6 +109,7 @@ jobs:
           PROMPT: ${{ vars.FLOP_PROMPT }}
           LOW_MIN_ESCROW: ${{ vars.LOW_MIN_ESCROW }}
           AVOID_MINERS: ${{ vars.AVOID_MINERS }}
+          RESERVE_FLOP: ${{ vars.RESERVE_FLOP }}
           SLOW_SECONDS: ${{ vars.SLOW_SECONDS }}
           SLOW_DAYS: ${{ vars.SLOW_DAYS }}
           ENDPOINT: ${{ inputs.endpoint }}
