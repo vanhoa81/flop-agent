@@ -3,7 +3,7 @@
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
 //    above MAX_OPEN_FEE (default 1.3 FLOP), because a failed open still pays the full fee
-//  - keeps 1 FLOP (RESERVE_FLOP) as gas for the open and for refund calls, or 1.5 x the fee + 0.2 FLOP when that is more
+//  - keeps 1 FLOP (RESERVE_FLOP) as gas for the open and for refund calls, or 2.5 x the fee + 0.2 FLOP when that is more
 //  - never opens below the 3.5 FLOP minimum escrow
 //  - stops a run once more than BURN_MAX (default 3 FLOP) was lost to failed attempts
 //  - each run looks for up to three miners that recently settled payments on the explorer and only
@@ -135,10 +135,22 @@ const MAX_FEE = parseFlop((process.env.MAX_OPEN_FEE || "1.3").trim()); // highes
 const MIN_ESCROW = parseFlop((process.env.MIN_ESCROW || "3.5").trim()); // the miners' minimum escrow
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
-// FLOP that always stays in the wallet as gas: RESERVE_FLOP (default 1), or 1.5 x the open fee + 0.2 FLOP when that is more
+// FLOP that always stays in the wallet as gas: RESERVE_FLOP (default 1), or 2.5 x the open fee + 0.2 FLOP when that is more
+// (one open fee, then a refund call with a 25% margin, and a little for fee swings of 15-20% within a minute)
+// The SDK refuses to open a channel above a 50x fee multiplier by default (maxFeeMultiplierRaw overrides it).
+// The chain itself caps the multiplier at 100x, so MAX_FEE_MULTIPLIER defaults to 100; MAX_OPEN_FEE still limits the real fee.
+const FEE_SCALE = typeof sdk.FEE_MULTIPLIER_SCALE === "bigint" ? sdk.FEE_MULTIPLIER_SCALE : 10n ** 18n;
+const MAX_MULT = Number(process.env.MAX_FEE_MULTIPLIER || 100);
+const FEE_CEIL_RAW = (BigInt(Math.round(MAX_MULT * 1000)) * FEE_SCALE) / 1000n;
+const multOf = async (api) => {
+  try {
+    const v = await api.query.transactionPayment.nextFeeMultiplier();
+    return Number(v.toBigInt() / 10n ** 15n) / 1000 * (Number(10n ** 18n) / Number(FEE_SCALE));
+  } catch { return null; }
+};
 const RESERVE_MIN = parseFlop((process.env.RESERVE_FLOP || "1").trim());
 const reserveFor = (fee) => {
-  const byFee = ((fee === null ? MAX_FEE : fee) * 3n) / 2n + EXTRA_RESERVE;
+  const byFee = ((fee === null ? MAX_FEE : fee) * 5n) / 2n + EXTRA_RESERVE;
   return byFee > RESERVE_MIN ? byFee : RESERVE_MIN;
 };
 // Low-balance mode: when the balance is too small for the normal escrow, spend everything except the gas reserve (1 FLOP by default)
@@ -457,6 +469,7 @@ async function runOne(api, pair, c, esc, label) {
         maxFlop: esc,
         via: "force",
         maxDurationSeconds: 1200,
+        maxFeeMultiplierRaw: FEE_CEIL_RAW,
         onPrepared: async (intent) => {
           preparedId = idHex(intent.channelId);
           console.log(`${label} channel prepared ${el()}:`, preparedId);
@@ -704,6 +717,8 @@ async function main() {
 
     tries++;
     console.log(`miner ${tries} of ${MAX_TRIES}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP`);
+    const multNow = await multOf(api);
+    if (multNow !== null) console.log(`fee multiplier now: ${multNow.toFixed(1)}x (ceiling ${MAX_MULT}x)`);
     const m = await runOne(api, pair, c, esc, "main");
     if (m.ok) {
       if (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) {
@@ -722,7 +737,8 @@ async function main() {
     if (m.noBlame) {
       console.log("not remembering this miner as failed");
     } else {
-      const slow = (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) || /acknowledg/i.test(String(m.msg || ""));
+      const stormy = multNow !== null && multNow > 50; // many miners sign no offers above 50x, so a missing acknowledgement may not be their fault
+      const slow = !stormy && ((m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) || /acknowledg/i.test(String(m.msg || "")));
       markBad(c, slow ? "slow" : "fail", m.verifiedSecs);
       console.log(slow
         ? `remembering ${c.miner.slice(0, 8)}... as slow (no acknowledgement or too late) for ${SLOW_MS / 86400000} days`
