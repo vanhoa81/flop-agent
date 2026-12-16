@@ -2,7 +2,8 @@ name: FLOP Testnet agent claim
 
 on:
   schedule:
-    - cron: "7 */6 * * *"
+    # A check costs about one billed minute when it skips (GitHub rounds a job up to a full minute); use "*/20" on a public repo
+    - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -17,6 +18,10 @@ on:
         default: "0"
       auto:
         description: "true when started by a timer or by the spend run (applies the stopped-issue rule)"
+        required: false
+        default: "false"
+      ignore_rest:
+        description: "true = claim even though the claim memory says the daily limit was reached (the faucet may still refuse)"
         required: false
         default: "false"
 
@@ -35,6 +40,14 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Remember the claim history (restored from the last run)
+        uses: actions/cache/restore@v4
+        with:
+          path: .claim-memory.json
+          key: claim-memory-${{ github.run_id }}
+          restore-keys: |
+            claim-memory-
 
       - name: Reopen claiming when a spend settled after the last claim
         env:
@@ -58,14 +71,39 @@ jobs:
           AUTO: ${{ inputs.auto }}
         run: |
           skip=false
+          reason=""
           if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             stopped=$(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq length)
             if [ "$stopped" != "0" ]; then
-              skip=true
+              skip=true; reason="a 'Testnet claim stopped' issue is open"
+            fi
+            # resting after the daily limit (claim memory)
+            if [ "$skip" = "false" ] && [ -f .claim-memory.json ]; then
+              resume=$(jq -r '.resumeAt // 0 | floor' .claim-memory.json 2>/dev/null || echo 0)
+              if [ "${resume:-0}" -gt "$(( $(date +%s) * 1000 ))" ]; then
+                skip=true; reason="resting until $(date -u -d "@$(( resume / 1000 ))" +%FT%TZ) (claim memory)"
+              fi
+            fi
+            if [ "$skip" = "false" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              # the timer only claims when the faucet serves grants
+              status=$(curl -fsS -m 20 -A flop-testnet-agent/1.0 https://faucet.flop.network/limits 2>/dev/null | jq -r '.faucet.status // empty' 2>/dev/null || true)
+              if [ -n "$status" ] && [ "$status" != "open" ]; then
+                skip=true; reason="the faucet status is $status"
+              fi
+            fi
+            if [ "$skip" = "false" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              # the next grant needs a finalized spend of the last one: claim again only after a spend settled
+              last_claim=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+              if [ -n "$last_claim" ]; then
+                last_spend=$(gh issue list --state all --search 'in:title "Testnet spend sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+                if [ -z "$last_spend" ] || [ "$(date -u -d "$last_spend" +%s)" -le "$(date -u -d "$last_claim" +%s)" ]; then
+                  skip=true; reason="no spend settled since the last claim"
+                fi
+              fi
             fi
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          echo "skip=$skip"
+          echo "skip=$skip ${reason:+($reason)}"
 
       - uses: actions/setup-node@v4
         if: steps.gate.outputs.skip != 'true'
@@ -92,6 +130,8 @@ jobs:
           SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
           WAIT_MIN: ${{ inputs.wait_minutes || '0' }}
           MAX_CHAIN_PER_DAY: ${{ vars.MAX_CHAIN_PER_DAY }}
+          CLAIM_DAY_LIMIT: ${{ vars.CLAIM_DAY_LIMIT }}
+          CLAIM_IGNORE_REST: ${{ inputs.ignore_rest }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
@@ -155,3 +195,10 @@ jobs:
             fi
           fi
           exit 0
+
+      - name: Save the claim history (also when the run failed or was cancelled)
+        if: always() && steps.gate.outputs.skip != 'true' && hashFiles('.claim-memory.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .claim-memory.json
+          key: claim-memory-${{ github.run_id }}
