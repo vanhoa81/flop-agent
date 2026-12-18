@@ -1,4 +1,4 @@
-// FLOP Testnet agent: pay one independent miner for an inference session.
+    // FLOP Testnet agent: pay one independent miner for an inference session.
 // MAX_FLOP=all spends the whole free balance minus a fee-scaled reserve in one session.
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
@@ -38,12 +38,12 @@ const MAX_DURATION_SEC = Number(process.env.MAX_DURATION_SEC || 1200);
 // PATIENCE_SEC (or without settlement SETTLE_PATIENCE_SEC after the reply) is left, not waited for: the next one starts at once, and
 // the left channels are refunded at the end of the round and the refunded FLOP is spent in the next round. PATIENCE_SEC=0: wait as before.
 const SPLIT_SESSIONS = Math.max(1, Math.floor(Number(process.env.SPLIT_SESSIONS || 1)));
-const PATIENCE_MS = Number(process.env.PATIENCE_SEC === undefined || process.env.PATIENCE_SEC === "" ? 600 : process.env.PATIENCE_SEC) * 1000;
+const PATIENCE_MS = Number(process.env.PATIENCE_SEC === undefined || process.env.PATIENCE_SEC === "" ? 360 : process.env.PATIENCE_SEC) * 1000;
 const SETTLE_MS = Number(process.env.SETTLE_PATIENCE_SEC || 300) * 1000;
 const SPLIT_ROUNDS = 3;
 const SESSION_TIMEOUT_MS = Math.min(28 * 60 * 1000, (MAX_DURATION_SEC + 180) * 1000); // give up on one paid session
 const MAX_TRIES = 3; // miners tried in one session (one run of this script)
-const BUDGET_MS = Number(process.env.BUDGET_MIN || 60) * 60 * 1000; // do not start a new miner after this long
+const BUDGET_MS = Number(process.env.BUDGET_MIN || 20) * 60 * 1000; // do not start a new miner after this long
 const T0 = Date.now();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -679,7 +679,7 @@ async function main() {
     escrow = spendable;
     console.log(`all-in mode: escrow would be ${fmt(escrow)} FLOP`);
   } else {
-    escrow = parseFlop(process.env.MAX_FLOP || "5"); // CEILING: the escrow of each session is set by the miner, never above this
+    escrow = parseFlop(process.env.MAX_FLOP || "10"); // CEILING: the escrow of each session is set by the miner, never above this
     if (escrow < MIN_ESCROW) soft(`MAX_FLOP is below the minimum escrow ${fmt(MIN_ESCROW)}`);
     if (free0 < MIN_ESCROW + reserve0) short("not enough free FLOP for the smallest escrow and the fee reserve");
   }
@@ -740,7 +740,8 @@ async function main() {
     const sizeOf = (c) => { const m = String(c.slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
     // same size: the miner with the better success ratio first. Fresh miners stay ahead of the others, but the others are sorted by size too
     // (the explorer often gives no timestamps, so every miner counts as "not fresh").
-    const bySize = (x, y) => (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
+    const shaky = (c) => (Number(c.ratio || 0) < 0.6 ? 1 : 0); // a miner that fails often costs fees and minutes: try it last
+    const bySize = (x, y) => (shaky(x) - shaky(y)) || (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
     list = [...good.slice(0, 12).sort(bySize), ...good.slice(12).sort(bySize), ...rest.sort(bySize)];
     const bad0 = loadBad();
     // Miners to avoid by hand: the AVOID_MINERS variable, addresses or their first 6+ characters, separated by commas or spaces.
@@ -834,6 +835,9 @@ async function main() {
       // gas: this fee and the fees of the parts still to open, plus the refund calls of the channels that may be left
       const recFee = REC_FEE > fee ? REC_FEE : fee;
       const reserve = reserveFor(fee) + BigInt(Math.max(partsLeft - 1, 0)) * fee + BigInt(Math.max(splitN - 1, 0)) * recFee;
+      if (!(ALL || lowMode) && free < MIN_ESCROW + reserve) {
+        if (mustEnd(`not enough free FLOP for even the smallest escrow ${fmt(MIN_ESCROW)} FLOP above the fee reserve ${fmt(reserve)} FLOP (wallet ${fmt(free)} FLOP)`)) break;
+      }
       let esc = escrow;
       if (!(ALL || lowMode)) {
         // the escrow follows the miner: the smallest escrow of its recent paid sessions (what it has accepted), never above the ceiling
@@ -948,4 +952,4 @@ async function main() {
   soft("no miner completed a paid session in this run; will try again");
 }
 
-main().catch((e) => stop(String(e && e.message ? e.message : e).slice(0, 300)));
+main().catch((e) => stop(String(e && e.message ? e.message : e).slice(0, 300)));         
