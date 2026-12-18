@@ -81,9 +81,10 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          EXTRA_MINER_ISSUES: ${{ vars.EXTRA_MINER_ISSUES }}
         run: |
           : > comments.txt
-          for n in 1884 1338; do
+          for n in 1884 1338 $EXTRA_MINER_ISSUES; do
             gh api "repos/flop-labs/network/issues/$n" --jq '.body // ""' >> comments.txt || true
             echo "=====COMMENT=====" >> comments.txt
             gh api --paginate "repos/flop-labs/network/issues/$n/comments" --jq '.[] | .body + "\n=====COMMENT====="' >> comments.txt || true
@@ -99,7 +100,7 @@ jobs:
           restore-keys: |
             bad-miners-
 
-      - name: Spend one session (escrow set by the miner, capped; up to two tries, then stop)
+      - name: Spend one session (escrow set by the miner, capped; up to three miners, then stop)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
@@ -156,6 +157,10 @@ jobs:
 
           if [ "$success" = "1" ]; then
             gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow ceiling: $MAX_FLOP). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            # channels left for the recover workflow (the refund must wait for the chain): start recover for each, once
+            for ch in $(grep '^UNRESOLVED CHANNELS:' out.txt | grep -oE '0x[0-9a-fA-F]{64}' | tr 'A-FX' 'a-fx' | sort -u); do
+              gh workflow run recover.yml -f channel="$ch" -f send=true -f auto=true
+            done
             for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
               gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
             done
