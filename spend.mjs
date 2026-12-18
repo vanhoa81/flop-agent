@@ -726,13 +726,22 @@ async function main() {
     console.log("miners with recent settled payments on the explorer:", rankedAll.length);
     const ranked = [...rankedAll]
       .sort((a, b) => (Number(fresh(b)) - Number(fresh(a))) || (b.score - a.score))
-      .slice(0, 30);
-    const proven = (await pool(ranked, 4, proof)).filter(Boolean);
+      .slice(0, Number(process.env.PROOF_POOL || 120)); // the model name is only known after the info-proof, so check many miners to find the big models
+    const proven = (await pool(ranked, 8, proof)).filter(Boolean);
+    {
+      const sz = (c) => { const m = String(c.slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
+      const bySlug = {};
+      for (const c of proven) bySlug[c.slug] = (bySlug[c.slug] || 0) + 1;
+      console.log("ready miners by model (checked " + ranked.length + "): " + Object.entries(bySlug).sort((x, y) => sz({ slug: y[0] }) - sz({ slug: x[0] })).map(([k, v]) => `${k} x${v}`).join(", "));
+    }
     const good = proven.filter(fresh);
     const rest = proven.filter((c) => !fresh(c));
     // the biggest model first: more compute per token = more G_n = more vouchers (14b beats 8b, 32b beats 14b)
     const sizeOf = (c) => { const m = String(c.slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
-    list = [...shuffle(good.slice(0, 12)).sort((x, y) => sizeOf(y) - sizeOf(x)), ...good.slice(12), ...rest];
+    // same size: the miner with the better success ratio first. Fresh miners stay ahead of the others, but the others are sorted by size too
+    // (the explorer often gives no timestamps, so every miner counts as "not fresh").
+    const bySize = (x, y) => (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
+    list = [...good.slice(0, 12).sort(bySize), ...good.slice(12).sort(bySize), ...rest.sort(bySize)];
     const bad0 = loadBad();
     // Miners to avoid by hand: the AVOID_MINERS variable, addresses or their first 6+ characters, separated by commas or spaces.
     const avoid = (process.env.AVOID_MINERS || "").split(/[\s,]+/).filter((x) => x.length >= 6);
