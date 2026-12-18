@@ -1,4 +1,4 @@
-    // FLOP Testnet agent: pay one independent miner for an inference session.
+// FLOP Testnet agent: pay one independent miner for an inference session.
 // MAX_FLOP=all spends the whole free balance minus a fee-scaled reserve in one session.
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
@@ -952,4 +952,4 @@ async function main() {
   soft("no miner completed a paid session in this run; will try again");
 }
 
-main().catch((e) => stop(String(e && e.message ? e.message : e).slice(0, 300)));         
+main().catch((e) => stop(String(e && e.message ? e.message : e).slice(0, 300)));
