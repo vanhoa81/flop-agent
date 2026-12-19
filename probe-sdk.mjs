@@ -107,4 +107,54 @@ async function main() {
   }
   writeFileSync("probe.md", out.join("\n"));
 }
-main().catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
+// Round 2: the exact multi-turn API (LongSession / ChannelSession / agent driver) and where "durable" is decided.
+async function main2() {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  log(`## ROUND 2: SDK ${pkg.version}`);
+  const sdk = await import("@flop-labs/sdk");
+  const cc = sdk.computeChannel || {};
+  const names = Object.keys(cc).filter((n) => /Session|Long|Journal|Turn|Envelope|Offer|Driver|Budget|Allowance|Chat|Estimate|Store/i.test(n)).sort();
+  log(`computeChannel names (${names.length}): ` + names.join(", "));
+  for (const n of ["LongSession", "ChannelSession", "AgentSessionClient"]) {
+    const v = cc[n];
+    if (typeof v !== "function") { log(`- ${n}: not in computeChannel`); continue; }
+    const statics = Object.getOwnPropertyNames(v).filter((k) => typeof v[k] === "function" && !["length", "name", "prototype"].includes(k));
+    const protos = Object.getOwnPropertyNames(v.prototype || {}).filter((k) => k !== "constructor");
+    log(`- ${n}: statics: ${statics.join(", ") || "-"}; methods: ${protos.join(", ") || "-"}`);
+  }
+  const show = (rel, maxLines) => {
+    const p = join(root, rel);
+    if (!existsSync(p)) { log(`--- ${rel}: missing`); return; }
+    const lines = readFileSync(p, "utf8").split("\n").filter((l) => !/^\s*\/\/# sourceMappingURL/.test(l));
+    log(`--- ${rel} (${lines.length} lines${lines.length > maxLines ? `, first ${maxLines}` : ""})`);
+    lines.slice(0, maxLines).forEach((l) => log(l.slice(0, 170)));
+  };
+  show("dist/compute-channel/long-session.d.ts", 420);
+  show("dist/compute-channel/direct-session.d.ts", 260);
+  show("dist/compute-channel/session.d.ts", 200);
+  show("dist/compute-channel/agent-client.d.ts", 160);
+  show("dist/compute-channel/agent-driver.d.ts", 120);
+  show("dist/compute-channel/spend-journal.d.ts", 90);
+  // the driver loop: a working example of several prompts in one channel
+  const drv = join(root, "dist/compute-channel/agent-driver.js");
+  if (existsSync(drv)) {
+    const lines = readFileSync(drv, "utf8").split("\n");
+    log("--- agent-driver.js lines 100-200");
+    lines.slice(99, 200).forEach((l, i) => log(`${100 + i}: ${l.slice(0, 170)}`));
+  }
+  // where durable / onPrepared are decided
+  log("--- 'durable' and 'onPrepared' in compute-channel and client sources");
+  let shown = 0;
+  for (const f of walk(join(root, "dist")).map((p) => p.slice(root.length + 1)).filter((f) => /(compute-channel\/|dist\/client)[^/]*\.js$/.test(f) && !/a2a/.test(f))) {
+    const lines = readFileSync(join(root, f), "utf8").split("\n");
+    lines.forEach((l, i) => {
+      if (shown < 140 && /durable|onPrepared/i.test(l)) {
+        log(`${f}:${i + 1}: ${l.trim().slice(0, 200)}`);
+        shown++;
+      }
+    });
+  }
+  writeFileSync("probe.md", out.join("\n"));
+}
+
+(process.env.ROUND === "2" ? main2() : main()).catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
