@@ -1,0 +1,225 @@
+// FLOP Testnet: multi-turn session experiment (one channel, several turns, growing context) with the SDK's LongSession.
+//
+// Why: after runtime 1014057 the voucher is aggregateGn x 2e-8, and G_n grows with the context. One long turn often meets a
+// silent miner; several moderate turns in ONE channel, with a small escrow, have been the shape that minted the most.
+//
+// This script only spends when SEND=true. A dry run (SEND not true) verifies the miner, quotes the first purchase and exits.
+//
+// Input (environment):
+//   AGENT_WALLET_SEED   the wallet (Actions secret)
+//   MINER               miner SS58 address              ENDPOINT   its https session endpoint
+//   MODEL               model slug, e.g. qwen/qwen3-14b
+//   SEND                "true" = pay                    TURNS      number of turns (default 11)
+//   ESCROW_FLOP         escrow ceiling of ONE channel in FLOP (default 0.6)
+//   MAX_TOKENS          completion tokens per turn (default 1024)
+//   TABLE_CHARS_MT      size of the table in the first turn (default 8000 characters)
+// Output lines: "MULTI OK ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
+import { ApiPromise, WsProvider } from "@polkadot/api";
+import { Keyring } from "@polkadot/keyring";
+import { cryptoWaitReady, mnemonicValidate } from "@polkadot/util-crypto";
+import * as sdk from "@flop-labs/sdk";
+import { mkdirSync } from "node:fs";
+
+const env = process.env;
+const int = (v, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : d; };
+const SEND = env.SEND === "true";
+const MINER = (env.MINER || "").trim();
+const ENDPOINT = (env.ENDPOINT || "").trim().replace(/\/+$/, "");
+const MODEL = (env.MODEL || "").trim();
+const TURNS = Math.min(40, int(env.TURNS, 11));
+const ESCROW_FLOP = Number(env.ESCROW_FLOP || 0.6);
+const MAX_TOKENS = int(env.MAX_TOKENS, 1024);
+const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
+const WINDOW_SEC = int(env.WINDOW_SEC, 1200);
+const LOCK_SEC = int(env.MAX_LOCK_SEC, 1800);
+const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 150);
+const GN_PER_TOKEN = BigInt(int(env.GN_PER_TOKEN, 400)); // upper bound of G_n per token (prompt + completion), only to size the escrow check
+const MAX_MULT = Number(env.MAX_FEE_MULTIPLIER || 100);
+const INDEXER = (env.INDEXER_URL || "https://flopmesh.com").trim();
+const RPC_LIST = String(env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
+const flopToPlanck = (f) => BigInt(Math.round(f * 1e6)) * 10n ** 12n;
+const fmtFlop = (p) => (Number(BigInt(p) / 10n ** 12n) / 1e6).toFixed(6);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jsonSafe = (v) => JSON.stringify(v, (k, x) => (typeof x === "bigint" ? x.toString() : x instanceof Uint8Array ? `0x${Buffer.from(x).toString("hex").slice(0, 16)}…` : x));
+const short = (s, n = 300) => String(s).replace(/\s+/g, " ").slice(0, n);
+function stop(msg, code = 1) { console.error("MULTI STOP: " + msg); process.exit(code); }
+
+// ---- the conversation: a real table, then follow-up questions about it ----
+function makeTable(chars) {
+  const regions = ["East", "West", "North", "South", "Central"];
+  const products = ["widget", "gadget", "sprocket", "cable", "valve", "sensor", "bracket", "gizmo"];
+  const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+  let csv = "date,region,product,units,unit_price,discount_pct,returns\n";
+  let day = 0;
+  while (csv.length < chars) {
+    const d = new Date(Date.UTC(2026, 0, 1 + (day++ % 330))).toISOString().slice(0, 10);
+    csv += `${d},${regions[rnd(0, 4)]},${products[rnd(0, 7)]}-${rnd(1, 9)},${rnd(1, 400)},${(Math.random() * 90 + 5).toFixed(2)},${rnd(0, 25)},${rnd(0, 20)}\n`;
+  }
+  return csv;
+}
+const QUESTIONS = [
+  "Give an overview: total units and total revenue (units x unit_price x (1 - discount_pct/100)) for each region.",
+  "Which product family has the highest revenue and which the lowest? Show the calculation for both.",
+  "How do discounts relate to units sold? Compare rows with a discount above and below the median discount.",
+  "Which region has the most returns relative to units sold? Rank all regions and explain the gaps.",
+  "Find rows whose unit_price looks like an outlier and explain why each one stands out.",
+  "Compute revenue by month and describe the trend, naming the best and the worst month.",
+  "Which product and region pairs perform best? List the top five with their revenue.",
+  "Suggest three pricing changes and estimate the effect of each one using figures from the table.",
+  "Write a short risk list for the sales team based on returns and discounts, ordered by severity.",
+  "Draft a plan to improve the weakest region, with measurable targets for the next quarter.",
+  "Summarise everything we discussed in a table of key figures, then give one final recommendation.",
+];
+const SYSTEM = "You are a careful data analyst. Answer completely and concretely, using numbers from the table and from your earlier answers.";
+
+async function connectApi() {
+  let last = "";
+  for (let k = 0; k < 5; k++) {
+    const url = RPC_LIST[k % RPC_LIST.length];
+    try {
+      const provider = new WsProvider(url, 2500, {}, 20000);
+      const api = await Promise.race([
+        ApiPromise.create({ provider }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("websocket connect timeout")), 60000)),
+      ]);
+      return api;
+    } catch (e) { last = short(e && e.message ? e.message : e, 120); console.log(`connect to ${url} failed: ${last}`); await sleep(5000); }
+  }
+  stop("the RPC does not answer (" + last + ")");
+}
+
+async function main() {
+  if (!MINER || !ENDPOINT || !MODEL) stop("MINER, ENDPOINT and MODEL are required (copy them from a spend log line: miner address, host, model)");
+  if (!/^https:\/\//.test(ENDPOINT)) stop("ENDPOINT must start with https://");
+  const phrase = (env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
+  if (!phrase) stop("AGENT_WALLET_SEED is not set");
+  await cryptoWaitReady();
+  if (!mnemonicValidate(phrase)) stop("the secret is not a valid seed phrase");
+  const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
+  console.log("Wallet address:", pair.address);
+  console.log(`Mode: ${SEND ? "WILL PAY" : "dry run (nothing is bought)"}; miner ${MINER.slice(0, 8)}... model ${MODEL}; ${TURNS} turns; escrow ceiling ${ESCROW_FLOP} FLOP; max tokens ${MAX_TOKENS}`);
+
+  const cc = sdk.computeChannel;
+  if (!cc || !cc.LongSession || !cc.FileSpendJournal) stop("this SDK has no computeChannel.LongSession / FileSpendJournal");
+  const Submitter = cc.FlopChainSubmitter || sdk.FlopChainSubmitter;
+  if (!Submitter) stop("FlopChainSubmitter is not exported by this SDK; exports with Submitter in the name: " + Object.keys({ ...sdk, ...cc }).filter((n) => /Submitter/i.test(n)).join(", "));
+
+  const api = await connectApi();
+  const genesis = api.genesisHash.toHex();
+  const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
+  console.log(`genesis ${genesis.slice(0, 12)}...; free balance ${fmtFlop(free)} FLOP`);
+
+  // the miner's identity (the chain re-checks it before any purchase)
+  let info = null;
+  const tried = [];
+  for (const fn of ["fetchMinerSessionInfo", "fetchProvenSessionInfo"]) {
+    if (typeof cc[fn] !== "function") continue;
+    try { info = await cc[fn](ENDPOINT); tried.push(`${fn}: ok (keys: ${Object.keys(info || {}).slice(0, 12).join(",")})`); if (info && info.modelIdentity) break; }
+    catch (e) { tried.push(`${fn}: ${short(e && e.message ? e.message : e, 160)}`); }
+  }
+  tried.forEach((t) => console.log("session info -> " + t));
+  const modelIdentity = info && (info.modelIdentity || (info.info && info.info.modelIdentity));
+  if (!modelIdentity) { await api.disconnect(); stop("could not read the miner's model identity (see the lines above); nothing was bought"); }
+
+  const dir = ".flop-journal";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const journal = new cc.FileSpendJournal(dir, genesis, pair.address);
+  const submitter = new Submitter(api, pair);
+  const ac = new AbortController();
+
+  const cfg = {
+    api, submitter, journal,
+    miner: MINER, endpoint: ENDPOINT, modelIdentity,
+    windowSeconds: WINDOW_SEC, maxLockSeconds: LOCK_SEC,
+    maxChannelPlanck: flopToPlanck(ESCROW_FLOP),
+    topUpPlanck: "required",
+    budgetPlanck: flopToPlanck(ESCROW_FLOP * 2), // one channel, and at most one rollover
+    maxFeeMultiplierRaw: BigInt(Math.round(MAX_MULT * 1000)) * 10n ** 15n,
+    maxTurns: Math.max(TURNS + 1, 2),
+    worstCaseTurnGn: (envelope) => {
+      const chars = jsonSafe(envelope.messages || []).length;
+      const tokens = BigInt(Math.ceil(chars / 3)) + BigInt(envelope.max_tokens || MAX_TOKENS);
+      return tokens * GN_PER_TOKEN;
+    },
+    turnTimeoutSeconds: TURN_TIMEOUT_SEC,
+    indexerUrl: INDEXER,
+    turnSignal: ac.signal,
+    beforeSpend: async (kind) => { console.log(`about to spend (${kind})`); },
+  };
+
+  let session;
+  try { session = await cc.LongSession.open(cfg); }
+  catch (e) { await api.disconnect(); stop("LongSession.open failed (nothing was bought): " + short(e && e.stack ? e.stack : e, 700)); }
+  console.log("LongSession opened (the miner and model were verified; nothing is bought until a turn needs it)");
+
+  const seenChannels = new Set();
+  const noteChannel = (id) => { if (id && !seenChannels.has(String(id))) { seenChannels.add(String(id)); console.log(`CHANNEL: ${id}`); } };
+  const printReport = (label, r) => {
+    if (!r) return;
+    console.log(`${label}: debited ${fmtFlop(r.debited || 0n)} FLOP; unresolved ${(r.unresolved || []).length}; channels ${(r.channels || []).length}`);
+    for (const c of r.channels || []) { noteChannel(c.channelId || c.id); console.log("  " + short(jsonSafe(c), 260)); }
+  };
+
+  // what an earlier run left in the journal
+  try { printReport("journal on start", await session.recover()); } catch (e) { console.log("recover on start failed: " + short(e && e.message ? e.message : e, 200)); }
+
+  const table = makeTable(TABLE_CHARS);
+  const messages = [{ role: "system", content: SYSTEM }];
+  const makeEnvelope = (userText) => ({ version: "flop.chat-turn.v2", model: MODEL, messages: [...messages, { role: "user", content: userText }], max_tokens: MAX_TOKENS });
+  const firstUser = `Here is a sales table in CSV form.\n${table}\nQuestion 1: ${QUESTIONS[0]}`;
+
+  if (!SEND) {
+    try {
+      const env1 = makeEnvelope(firstUser);
+      if (typeof cc.validateChatTurnEnvelope === "function") cc.validateChatTurnEnvelope(env1);
+      const q = await session.previewTurn(env1);
+      console.log("DRY RUN quote for the first turn: " + (q ? `${q.method}, escrow ${fmtFlop(q.amount)} FLOP` : "nothing to buy right now (an open channel can serve it)"));
+    } catch (e) { console.log("DRY RUN quote failed: " + short(e && e.message ? e.message : e, 400)); }
+    try { await session.close(); } catch {}
+    await api.disconnect();
+    console.log("MULTI OK dry run finished; nothing was bought");
+    return;
+  }
+
+  let sumGn = 0n, done = 0;
+  const t0 = Date.now();
+  const stamp = String(Date.now());
+  let streamed = "";
+  try {
+    for (let i = 0; i < TURNS; i++) {
+      const userText = i === 0 ? firstUser : `Question ${i + 1}: ${QUESTIONS[i % QUESTIONS.length]}`;
+      const envelope = makeEnvelope(userText);
+      streamed = "";
+      const res = await Promise.race([
+        session.turn(envelope, {
+          requestId: `multi-${stamp}-${i}`,
+          onText: (t) => { t = String(t); streamed = t.startsWith(streamed) ? t : streamed + t; },
+        }),
+        new Promise((_, rej) => setTimeout(() => { ac.abort(); rej(new Error(`turn ${i + 1} took longer than ${TURN_TIMEOUT_SEC * 2}s`)); }, TURN_TIMEOUT_SEC * 2000)),
+      ]);
+      noteChannel(res.channelId);
+      const rc = res.receipt || {};
+      if (i === 0) console.log("receipt keys: " + Object.keys(rc).join(", "));
+      const gnKey = Object.keys(rc).find((k) => /^g_?n$/i.test(k));
+      const gn = gnKey && typeof rc[gnKey] === "bigint" ? rc[gnKey] : 0n;
+      sumGn += gn;
+      done++;
+      console.log(`turn ${i + 1}/${TURNS} verified [+${Math.round((Date.now() - t0) / 1000)}s]: G_n ${gn}, total ${sumGn}, reply ${streamed.length} characters, context ${jsonSafe(envelope.messages).length} characters`);
+      if (!streamed.trim()) { console.log("no reply text was streamed; the conversation cannot continue (receipt keys above)"); break; }
+      messages.push({ role: "user", content: userText }, { role: "assistant", content: streamed });
+    }
+  } catch (e) {
+    console.log("turn failed: " + short(e && e.stack ? e.stack : e, 600));
+  }
+
+  let report = null;
+  try {
+    report = await Promise.race([session.close(), new Promise((_, rej) => setTimeout(() => rej(new Error("close took longer than 300s")), 300000))]);
+  } catch (e) { console.log("close failed: " + short(e && e.message ? e.message : e, 300)); }
+  printReport("journal after close", report);
+  try { await api.disconnect(); } catch {}
+  const voucher = Number(sumGn) * 2e-8;
+  console.log(`${done > 0 ? "MULTI OK" : "MULTI STOP:"} ${done} of ${TURNS} turns verified; total G_n ${sumGn}; voucher about ${voucher.toFixed(4)}; ${Math.round((Date.now() - t0) / 1000)}s`);
+}
+
+main().then(() => process.exit(0)).catch((e) => stop(short(e && e.stack ? e.stack : e, 800)));
