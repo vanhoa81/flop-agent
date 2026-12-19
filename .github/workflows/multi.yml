@@ -54,7 +54,7 @@ jobs:
       - name: Install libraries (polkadot-js and the official FLOP SDK)
         run: |
           npm init -y >/dev/null
-          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
+          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util @polkadot/util-crypto @flop-labs/sdk
           npm ls @flop-labs/sdk --depth=0 || true
 
       - name: Restore the spend journal of earlier runs
