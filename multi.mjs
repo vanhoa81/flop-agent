@@ -185,7 +185,7 @@ async function main() {
   const dir = ".flop-journal";
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const journal = new cc.FileSpendJournal(dir, genesis, pair.address);
-  const submitter = new Submitter(api, pair);
+  const submitter = new Submitter(api, pair, true); // third argument: wait for finality, which LongSession requires of a spending submitter
   const ac = new AbortController();
 
   const cfg = {
