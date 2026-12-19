@@ -190,4 +190,31 @@ async function main3() {
   writeFileSync("probe.md", out.join("\n"));
 }
 
-(process.env.ROUND === "3" ? main3() : process.env.ROUND === "2" ? main2() : main()).catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
+// Round 4: the submitter LongSession needs ("the submitter must wait for finality").
+async function main4() {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  log(`## ROUND 4: SDK ${pkg.version}`);
+  const sdk = await import("@flop-labs/sdk");
+  const cc = sdk.computeChannel || {};
+  log("names with Submitter/Finality in computeChannel: " + Object.keys(cc).filter((n) => /Submitter|Finality|Spending/i.test(n)).join(", "));
+  log("names with Submitter/Finality at top level: " + Object.keys(sdk).filter((n) => /Submitter|Finality|Spending/i.test(n)).join(", "));
+  const show = (rel, from, to) => {
+    const p = join(root, rel);
+    if (!existsSync(p)) { log(`--- ${rel}: missing`); return; }
+    const lines = readFileSync(p, "utf8").split("\n");
+    log(`--- ${rel} lines ${from}-${Math.min(to, lines.length)} of ${lines.length}`);
+    lines.slice(from - 1, to).forEach((l, i) => log(`${from + i}: ${l.slice(0, 170)}`));
+  };
+  show("dist/compute-channel/flop-submitter.d.ts", 1, 140);
+  show("dist/compute-channel/flop-submitter.js", 1, 170);
+  show("dist/compute-channel/long-session.js", 190, 215);
+  log("--- 'finality' / 'waitFor' in flop-submitter.js and long-session.js");
+  for (const rel of ["dist/compute-channel/flop-submitter.js", "dist/compute-channel/long-session.js", "dist/client.js"]) {
+    const p = join(root, rel);
+    if (!existsSync(p)) continue;
+    readFileSync(p, "utf8").split("\n").forEach((l, i) => { if (/waitsFor|waitFor|finality|Finality|finalized/.test(l) && /submitter|Submitter|waits/i.test(l)) log(`${rel}:${i + 1}: ${l.trim().slice(0, 170)}`); });
+  }
+  writeFileSync("probe.md", out.join("\n"));
+}
+
+(process.env.ROUND === "4" ? main4() : process.env.ROUND === "3" ? main3() : process.env.ROUND === "2" ? main2() : main()).catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
