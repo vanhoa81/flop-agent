@@ -2,6 +2,13 @@ name: FLOP SDK probe (reads the installed SDK, costs no FLOP)
 
 on:
   workflow_dispatch:
+    inputs:
+      round:
+        description: "1 = overview, 2 = exact multi-turn API (long-session, direct-session, agent driver)"
+        required: true
+        default: "2"
+        type: choice
+        options: ["1", "2"]
 
 permissions:
   contents: read
@@ -24,6 +31,8 @@ jobs:
           npm ls @flop-labs/sdk --depth=0 || true
 
       - name: Probe (no wallet, no seed, no chain)
+        env:
+          ROUND: ${{ inputs.round }}
         run: |
           node probe-sdk.mjs
           {
