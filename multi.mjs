@@ -17,6 +17,7 @@
 import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, mnemonicValidate } from "@polkadot/util-crypto";
+import { hexToU8a, u8aToHex } from "@polkadot/util";
 import * as sdk from "@flop-labs/sdk";
 import { mkdirSync } from "node:fs";
 
@@ -88,6 +89,75 @@ async function connectApi() {
   stop("the RPC does not answer (" + last + ")");
 }
 
+// ---- the model identity LongSession needs as input ----
+// The SDK builds it from the chain registry (modelRegistry) for a direct session. Here it is proposed from the miner's own
+// info proof (untrusted) and completed from the registry; LongSession re-checks all of it against the chain and the
+// miner's signed proof before anything is bought, so a wrong guess fails with nothing paid.
+const toBytes = (v) => (v instanceof Uint8Array ? v : typeof v === "string" && /^(0x)?[0-9a-fA-F]{64}$/.test(v) ? hexToU8a(v.startsWith("0x") ? v : "0x" + v) : null);
+
+async function identityFromRegistry(api) {
+  const registry = api.query.modelRegistry;
+  if (!registry) return [];
+  const want = MODEL.toLowerCase();
+  const tail = want.split("/").pop();
+  const out = [];
+  for (const [key, raw] of await registry.models.entries()) {
+    if (!raw.isSome) continue;
+    const e = raw.unwrap();
+    const name = String((e.get ? e.get("modelName") : e.modelName) || "");
+    if (!(name.toLowerCase() === want || name.split("/").pop().toLowerCase() === tail)) continue;
+    if (e.status.toString() !== "Verified") continue;
+    const modelHash = key.args[0].toU8a();
+    const policies = await registry.allowedDecodePolicies(modelHash);
+    if (!policies.isSome) continue;
+    const allowed = Array.from(policies.unwrap(), (p) => p.toU8a());
+    for (const precision of e.supportedPrecisions) {
+      const root = await registry.measuredRoots(modelHash, precision);
+      if (!root.isSome) continue;
+      for (const decodePolicyHash of allowed) {
+        out.push({ requestedSlug: MODEL, registryModel: name, registryVersion: String((e.get ? e.get("version") : e.version) || ""), modelHash, measuredRoot: root.unwrap().toU8a(), decodePolicyHash, precision: Number(precision.index ?? 0), _precisionName: precision.toString() });
+      }
+    }
+  }
+  return out;
+}
+
+async function buildIdentity(api, cc) {
+  let mi = {};
+  try {
+    const req = await cc.requestSessionInfoProof(ENDPOINT);
+    const p = (req.proof && req.proof.proof) || req.proof || {};
+    console.log("info proof keys: " + Object.keys(p || {}).join(", "));
+    mi = p.model_identity || p.modelIdentity || {};
+    console.log("proof model_identity: " + short(jsonSafe(mi), 600));
+  } catch (e) { console.log("info proof request failed: " + short(e && e.message ? e.message : e, 200)); }
+  const pick = (...names) => { for (const n of names) if (mi[n] !== undefined && mi[n] !== null) return mi[n]; return undefined; };
+  let id = {
+    requestedSlug: pick("requested_slug", "requestedSlug") || MODEL,
+    registryModel: pick("registry_model", "registryModel"),
+    registryVersion: pick("registry_version", "registryVersion"),
+    modelHash: toBytes(pick("model_hash", "modelHash")),
+    measuredRoot: toBytes(pick("measured_root", "measuredRoot")),
+    decodePolicyHash: toBytes(pick("decode_policy_hash", "decodePolicyHash")),
+    precision: pick("precision", "precision_code"),
+    backendModelName: pick("backend_model_name", "backendModelName", "served_model_name"),
+  };
+  const missing = ["registryModel", "registryVersion", "modelHash", "measuredRoot", "decodePolicyHash", "precision"].filter((k) => id[k] === undefined || id[k] === null || id[k] === "");
+  if (missing.length || typeof id.precision !== "number") {
+    console.log("completing the identity from the chain registry (missing in the proof: " + (missing.join(", ") || "numeric precision") + ")");
+    const cands = await identityFromRegistry(api);
+    const match = cands.filter((c) => !id.modelHash || u8aToHex(c.modelHash) === u8aToHex(id.modelHash));
+    console.log(`registry candidates for ${MODEL}: ${cands.length}; matching the miner: ${match.length}`);
+    if (match.length !== 1) { for (const c of cands.slice(0, 6)) console.log("  candidate: " + short(jsonSafe({ ...c, modelHash: u8aToHex(c.modelHash), measuredRoot: u8aToHex(c.measuredRoot), decodePolicyHash: u8aToHex(c.decodePolicyHash) }), 300)); return null; }
+    const c = match[0];
+    id = { ...c, backendModelName: id.backendModelName, requestedSlug: id.requestedSlug };
+  }
+  if (!id.backendModelName) id.backendModelName = id.registryModel || MODEL;
+  delete id._precisionName;
+  console.log("identity: " + short(jsonSafe({ ...id, modelHash: u8aToHex(id.modelHash), measuredRoot: u8aToHex(id.measuredRoot), decodePolicyHash: u8aToHex(id.decodePolicyHash) }), 500));
+  return id;
+}
+
 async function main() {
   if (!MINER || !ENDPOINT || !MODEL) stop("MINER, ENDPOINT and MODEL are required (copy them from a spend log line: miner address, host, model)");
   if (!/^https:\/\//.test(ENDPOINT)) stop("ENDPOINT must start with https://");
@@ -109,17 +179,8 @@ async function main() {
   const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
   console.log(`genesis ${genesis.slice(0, 12)}...; free balance ${fmtFlop(free)} FLOP`);
 
-  // the miner's identity (the chain re-checks it before any purchase)
-  let info = null;
-  const tried = [];
-  for (const fn of ["fetchMinerSessionInfo", "fetchProvenSessionInfo"]) {
-    if (typeof cc[fn] !== "function") continue;
-    try { info = await cc[fn](ENDPOINT); tried.push(`${fn}: ok (keys: ${Object.keys(info || {}).slice(0, 12).join(",")})`); if (info && info.modelIdentity) break; }
-    catch (e) { tried.push(`${fn}: ${short(e && e.message ? e.message : e, 160)}`); }
-  }
-  tried.forEach((t) => console.log("session info -> " + t));
-  const modelIdentity = info && (info.modelIdentity || (info.info && info.info.modelIdentity));
-  if (!modelIdentity) { await api.disconnect(); stop("could not read the miner's model identity (see the lines above); nothing was bought"); }
+  const modelIdentity = await buildIdentity(api, cc);
+  if (!modelIdentity) { await api.disconnect(); stop("could not build the miner's model identity (see the lines above); nothing was bought"); }
 
   const dir = ".flop-journal";
   mkdirSync(dir, { recursive: true, mode: 0o700 });
