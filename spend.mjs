@@ -56,7 +56,9 @@ const modelSize = (slug) => { const m = String(slug || "").match(/(\d+(?:\.\d+)?
 // Big models read a long table slower, so they get more time before the session is left, and a miner that is late is not banned for days.
 const BIG_MODEL_B = Number(process.env.BIG_MODEL_B || 30);
 const PATIENCE_BIG_MS = Number(process.env.PATIENCE_BIG_SEC || 420) * 1000;
-const SHAKY_BELOW = Number(process.env.SHAKY_BELOW || 0.4); // success ratio under this = tried last (was 0.6)
+const SHAKY_BELOW = Number(process.env.SHAKY_BELOW || 0.4); // (kept for old settings; the order now uses the health test below)
+const HEALTHY_RATIO = Number(process.env.HEALTHY_RATIO || 0.7); // a healthy miner: success ratio at least this ...
+const HEALTHY_MIN_PAID = Number(process.env.HEALTHY_MIN_PAID || 3); // ... and at least this many paid sessions in the explorer window
 const DROP_WAIT_MS = Number(process.env.DROP_WAIT_SEC || 480) * 1000; // reply already verified, then the connection dropped: wait this long to reconnect and settle, else skip to the next session
 const DROP_WAIT_NOREPLY_MS = 120 * 1000; // connection dropped before any verified reply: short wait only
 const SESSION_TIMEOUT_MS = Math.min(28 * 60 * 1000, (MAX_DURATION_SEC + 180) * 1000); // give up on one paid session
@@ -157,6 +159,29 @@ function loadBad() {
     return out;
   } catch { return {}; }
 }
+// Channels whose refund must wait for the chain (a few minutes): kept here and refunded by a later pass of the same job, so nobody idles.
+const PENDING_FILE = ".pending-channels.json";
+const NOWAIT = process.env.REFUND_NOWAIT === "1";   // do not wait for the chain: refund only what is ready, keep the rest
+const DRAIN_ONLY = process.env.DRAIN_ONLY === "1";  // only refund the pending channels (waiting as long as needed), then exit
+function loadPending() { try { const a = JSON.parse(readFileSync(PENDING_FILE, "utf8")); return Array.isArray(a) ? a : []; } catch { return []; } }
+function savePending(a) { try { writeFileSync(PENDING_FILE, JSON.stringify(a)); } catch {} }
+function addPending(cid, verified) { const a = loadPending(); if (!a.some((x) => x.cid === cid)) a.push({ cid, verified: !!verified, t: Date.now() }); savePending(a); }
+function dropPending(cid) { savePending(loadPending().filter((x) => x.cid !== cid)); }
+async function drainPending(pair, failedOut) {
+  for (const p of loadPending()) {
+    const st = await channelName(p.cid);
+    const closed = st === "none" || (st && /Closed|Settled/i.test(st));
+    const r = closed ? "gone" : await selfRecover(pair, p.cid, { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S });
+    if (r === "pending") { console.log(`pending channel ${p.cid}: the chain does not allow the refund yet`); continue; }
+    dropPending(p.cid);
+    if (r === "failed") { failedOut.push(p.cid); console.log(`pending channel ${p.cid}: the refund failed`); continue; }
+    console.log(`pending channel ${p.cid}: ${r}; its escrow is back in the wallet${p.verified ? " (the reply was verified earlier)" : ""}`);
+  }
+}
+// The public RPC sometimes closes the websocket (1006) in the middle of a session. That is not the miner's fault.
+let wsDrops = 0;
+let KEEP_API = null;
+setInterval(() => { try { if (KEEP_API && KEEP_API.isConnected) KEEP_API.rpc.chain.getFinalizedHead().catch(() => {}); } catch {} }, 15000).unref();
 function markBad(c, kind = "fail", secs = null) {
   const b = loadBad();
   const prev = b[badKey(c)];
@@ -207,10 +232,11 @@ const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smal
 
 async function connect() {
   const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
+  provider.on("disconnected", () => { wsDrops++; });
   let timer;
   try {
     return await Promise.race([
-      ApiPromise.create({ provider }),
+      ApiPromise.create({ provider }).then((a) => { KEEP_API = a; return a; }),
       new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("websocket connect timeout")), 60000); }),
     ]);
   } finally {
@@ -667,6 +693,15 @@ async function main() {
   const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
   console.log("Wallet address:", pair.address);
 
+  if (DRAIN_ONLY) {
+    const f = [];
+    await drainPending(pair, f);
+    const ids = [...new Set([...f, ...loadPending().map((x) => x.cid)])];
+    if (ids.length) console.log(`UNRESOLVED CHANNELS: ${ids.join(" ")}`); else console.log("DRAIN OK: no channel left");
+    savePending([]);
+    process.exit(0);
+  }
+
   const minSpend = parseFlop(process.env.MIN_FLOP || "0.5");
   const normalNeed = minSpend > MIN_ESCROW ? minSpend : MIN_ESCROW;
   const isLow = (free, fee) => (LOW_BELOW !== null ? free < LOW_BELOW : free < normalNeed + reserveFor(fee));
@@ -770,11 +805,16 @@ async function main() {
       for (const c of proven) bySlug[c.slug] = (bySlug[c.slug] || 0) + 1;
       console.log("ready miners by model (checked " + ranked.length + "): " + Object.entries(bySlug).sort((x, y) => sz({ slug: y[0] }) - sz({ slug: x[0] })).map(([k, v]) => `${k} x${v}`).join(", "));
     }
+    const good = proven.filter(fresh);
+    const rest = proven.filter((c) => !fresh(c));
     // the biggest model first: more compute per token = more G_n = more vouchers (14b beats 8b, 32b beats 14b)
     const sizeOf = (c) => { const m = String(c.slug || "").match(/(\d+(?:\.\d+)?)\s*b\b/i); return m ? Number(m[1]) : 0; };
-    // only the model size decides the order; same size: the better success ratio, then more paid sessions
-    const bySize = (x, y) => (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
-    list = [...proven].sort(bySize);
+    // same size: the miner with the better success ratio first. Fresh miners stay ahead of the others, but the others are sorted by size too
+    // (the explorer often gives no timestamps, so every miner counts as "not fresh").
+    // healthy miners (good success ratio and a real payment history) come first, the biggest model first among them; the rest only after them
+    const shaky = (c) => (Number(c.ratio || 0) >= HEALTHY_RATIO && Number(c.paid || 0) >= HEALTHY_MIN_PAID ? 0 : 1);
+    const bySize = (x, y) => (shaky(x) - shaky(y)) || (sizeOf(y) - sizeOf(x)) || (Number(y.ratio || 0) - Number(x.ratio || 0)) || ((y.paid || 0) - (x.paid || 0));
+    list = [...good.sort(bySize), ...rest.sort(bySize)];
     const bad0 = loadBad();
     // Miners to avoid by hand: the AVOID_MINERS variable, addresses or their first 6+ characters, separated by commas or spaces.
     const avoid = (process.env.AVOID_MINERS || "").split(/[\s,]+/).filter((x) => x.length >= 6);
@@ -815,6 +855,7 @@ async function main() {
   const paid = [];      // { c, esc, m }
   let stuck = [];       // { cid, c, esc, verified, verifiedSecs }: channels left without an answer
   const unresolved = []; // left channels that could not be refunded
+  { const f = []; await drainPending(pair, f); for (const cid of f) unresolved.push({ cid }); } // channels kept by earlier passes
   let committed = 0n;   // escrow that is out of the wallet (paid or locked in a channel)
   let minerIdx = 0;
   let attempts = 0;
@@ -899,8 +940,10 @@ async function main() {
       console.log(`session ${attempts}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP; ${partsLeft} part(s) left`);
       const multNow = await multOf(api);
       if (multNow !== null) console.log(`fee multiplier now: ${multNow.toFixed(1)}x (ceiling ${MAX_MULT}x)`);
+      const drops0 = wsDrops;
       const m = await runOne(api, pair, c, esc, `s${attempts}`, { patienceMs: PATIENCE_MS > 0 && modelSize(c.slug) >= BIG_MODEL_B ? Math.max(PATIENCE_MS, PATIENCE_BIG_MS) : PATIENCE_MS, settleMs: SETTLE_MS, defer });
 
+      const rpcDrop = wsDrops > drops0; // the websocket to the chain closed during this session
       const stormy = multNow !== null && multNow > 50; // many miners sign no offers above 50x, so a missing acknowledgement may not be their fault
       if (m.ok) {
         if (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) {
@@ -915,9 +958,13 @@ async function main() {
       }
       if (m.deferred) {
         const bigM = modelSize(c.slug) >= BIG_MODEL_B;
-        markBad(c, (stormy || bigM) ? "fail" : "slow", m.verifiedSecs);
-        console.log(`remembering ${c.miner.slice(0, 8)}... as ${(stormy || bigM) ? "failed (a few hours)" : "slow"} (no answer in time)`);
-        tableScale = Math.max(0.25, tableScale * 0.75);
+        if (rpcDrop) {
+          console.log(`the RPC websocket dropped during this session: not remembering ${c.miner.slice(0, 8)}... as failed`);
+        } else {
+          markBad(c, (stormy || bigM) ? "fail" : "slow", m.verifiedSecs);
+          console.log(`remembering ${c.miner.slice(0, 8)}... as ${(stormy || bigM) ? "failed (a few hours)" : "slow"} (no answer in time)`);
+          tableScale = Math.max(0.25, tableScale * 0.75);
+        }
         stuck.push({ cid: m.cid, c, esc, verified: !!m.verified, verifiedSecs: m.verifiedSecs });
         committed += esc;
         // the part is NOT done: the next miner takes it at once (up to MAX_ATTEMPTS miners); all left channels are refunded at the end
@@ -926,8 +973,8 @@ async function main() {
         continue;
       }
       // a failure that left the FLOP in the wallet: the next miner takes the same part
-      if (m.noBlame) {
-        console.log("not remembering this miner as failed");
+      if (m.noBlame || rpcDrop) {
+        console.log("not remembering this miner as failed" + (rpcDrop ? " (the RPC websocket dropped)" : ""));
       } else {
         const slow = !stormy && ((m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) || /acknowledg/i.test(String(m.msg || "")));
         markBad(c, slow ? "slow" : "fail", m.verifiedSecs);
@@ -945,7 +992,8 @@ async function main() {
       for (const sc of stuck) {
         const st = await channelName(sc.cid);
         const closed = st === "none" || (st && /Closed|Settled/i.test(st));
-        const r = closed ? "gone" : await selfRecover(pair, sc.cid, { maxWaitS: REFUND_MAX_WAIT_S });
+        const r = closed ? "gone" : await selfRecover(pair, sc.cid, { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S });
+        if (r === "pending" && NOWAIT) { addPending(sc.cid, sc.verified); console.log(`channel ${sc.cid} cannot be refunded yet; kept for the next pass (no waiting)`); continue; }
         if (r === "failed" || r === "pending") { unresolved.push(sc); console.log(r === "pending" ? `channel ${sc.cid} cannot be refunded yet; left for the recover workflow` : `channel ${sc.cid} could not be refunded`); continue; }
         if (r === "gone" && sc.verified) {
           paid.push({ c: sc.c, esc: sc.esc, m: { verifiedSecs: sc.verifiedSecs, result: { channelId: sc.cid, settleTx: "(settled after waiting)", reply: "(reply verified earlier)" } } });
@@ -974,9 +1022,10 @@ async function main() {
     console.log("reply:", String((p.m.result && p.m.result.reply) || "").slice(0, 120).replace(/\s+/g, " "));
   }
   if (paid.length) console.log(`spent FLOP in this run: ${fmt(total)} in ${paid.length} session(s)`);
-  if (unresolved.length) {
+  if (unresolved.length || (!NOWAIT && loadPending().length)) {
     // the refund inside this run did not finish (any reason): close here, the workflow hands each channel to the recover workflow
-    const ids = unresolved.map((x) => x.cid);
+    const ids = [...new Set([...unresolved.map((x) => x.cid), ...(NOWAIT ? [] : loadPending().map((x) => x.cid))])];
+    if (!NOWAIT) savePending([]);
     console.log(`UNRESOLVED CHANNELS: ${ids.join(" ")}`);
     console.log("closing this run; the recover workflow takes these channels and the next spend run starts");
   }
