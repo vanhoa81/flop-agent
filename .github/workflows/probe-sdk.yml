@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       round:
-        description: "1 = overview, 2 = multi-turn API, 3 = model identity and a LongSession example"
+        description: "1 = overview, 2 = multi-turn API, 3 = model identity, 4 = the submitter LongSession needs"
         required: true
-        default: "3"
+        default: "4"
         type: choice
-        options: ["1", "2", "3"]
+        options: ["1", "2", "3", "4"]
 
 permissions:
   contents: read
