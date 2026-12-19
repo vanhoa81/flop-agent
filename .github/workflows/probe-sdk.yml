@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       round:
-        description: "1 = overview, 2 = exact multi-turn API (long-session, direct-session, agent driver)"
+        description: "1 = overview, 2 = multi-turn API, 3 = model identity and a LongSession example"
         required: true
-        default: "2"
+        default: "3"
         type: choice
-        options: ["1", "2"]
+        options: ["1", "2", "3"]
 
 permissions:
   contents: read
