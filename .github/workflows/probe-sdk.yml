@@ -1,0 +1,46 @@
+name: FLOP SDK probe (reads the installed SDK, costs no FLOP)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the same libraries as the spend workflow
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
+          npm ls @flop-labs/sdk --depth=0 || true
+
+      - name: Probe (no wallet, no seed, no chain)
+        run: |
+          node probe-sdk.mjs
+          {
+            echo '### FLOP SDK probe'
+            echo '```'
+            head -c 900000 probe.md
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the SDK's own compute-channel files for download
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-source
+          path: |
+            probe.md
+            node_modules/@flop-labs/sdk/package.json
+            node_modules/@flop-labs/sdk/dist/compute-channel/*.js
+            node_modules/@flop-labs/sdk/dist/compute-channel/*.d.ts
+          if-no-files-found: warn
