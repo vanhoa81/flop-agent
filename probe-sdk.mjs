@@ -157,4 +157,37 @@ async function main2() {
   writeFileSync("probe.md", out.join("\n"));
 }
 
-(process.env.ROUND === "2" ? main2() : main()).catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
+// Round 3: how the SDK builds the model identity, and a real LongSession.open example from inside the package.
+async function main3() {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  log(`## ROUND 3: SDK ${pkg.version}`);
+  log(`bin: ${JSON.stringify(pkg.bin || null)}; scripts: ${Object.keys(pkg.scripts || {}).join(", ") || "-"}`);
+  const all = walk(root).map((p) => p.slice(root.length + 1));
+  log("cli-like files: " + all.filter((f) => /(^|\/)(cli|bin)[\/.-]/i.test(f) && /\.(m?js|cjs|ts)$/.test(f)).slice(0, 40).join(", "));
+  const jsFiles = all.filter((f) => /\.(m?js)$/.test(f) && !/a2a|react|browser|ton|\.map$/.test(f));
+  const dtsFiles = all.filter((f) => /\.d\.ts$/.test(f));
+  const ctx = (files, re, before, after, maxLines, title) => {
+    log(`--- ${title}`);
+    let n = 0;
+    for (const f of files) {
+      const lines = readFileSync(join(root, f), "utf8").split("\n");
+      for (let i = 0; i < lines.length && n < maxLines; i++) {
+        if (!re.test(lines[i])) continue;
+        log(`# ${f}:${i + 1}`);
+        for (let k = Math.max(0, i - before); k <= Math.min(lines.length - 1, i + after); k++) { log(`${k + 1}: ${lines[k].slice(0, 170)}`); n++; }
+        i += after;
+      }
+      if (n >= maxLines) break;
+    }
+    if (!n) log("(none)");
+  };
+  ctx(dtsFiles, /interface VerifiedModelIdentity|type VerifiedModelIdentity/, 2, 30, 60, "VerifiedModelIdentity");
+  ctx(dtsFiles.filter((f) => /transport-http|peer-info|session-info/.test(f)), /fetchMinerSessionInfo|fetchProvenSessionInfo|requestSessionInfoProof|verifyProvenSessionInfo|fetchSessionInfoEvidence|interface MinerSessionInfo/, 6, 14, 150, "session info functions and MinerSessionInfo");
+  ctx(jsFiles, /LongSession\.open\(/, 40, 30, 200, "LongSession.open usages inside the SDK");
+  ctx(jsFiles.filter((f) => /direct-session-chain/.test(f)), /resolveIdentity/, 3, 40, 130, "resolveIdentity (how a direct session builds the identity)");
+  ctx(dtsFiles.filter((f) => /long-session-chain/.test(f)), /createLongSessionRuntime/, 6, 14, 40, "createLongSessionRuntime");
+  ctx(jsFiles.filter((f) => /direct-session-chain|long-session-chain/.test(f)), /modelIdentity|registeredModel|loadVerifiedModel|readQualification/, 1, 4, 100, "where the identity is read from the chain");
+  writeFileSync("probe.md", out.join("\n"));
+}
+
+(process.env.ROUND === "3" ? main3() : process.env.ROUND === "2" ? main2() : main()).catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
