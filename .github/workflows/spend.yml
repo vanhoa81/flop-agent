@@ -122,6 +122,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LOOP_MAX_SEC: ${{ vars.LOOP_MAX_SEC }}
           MAX_FAIL_PASSES: ${{ vars.MAX_FAIL_PASSES }}
+          OPEN_VIA: ${{ vars.OPEN_VIA }}
+          INDEXER_URLS: ${{ vars.INDEXER_URLS }}
+          MAX_TOKENS: ${{ vars.MAX_TOKENS }}
           HEALTHY_RATIO: ${{ vars.HEALTHY_RATIO }}
           HEALTHY_MIN_PAID: ${{ vars.HEALTHY_MIN_PAID }}
         run: |
