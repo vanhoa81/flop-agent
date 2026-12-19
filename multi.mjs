@@ -7,16 +7,16 @@
 //
 // Input (environment):
 //   AGENT_WALLET_SEED   the wallet (Actions secret)
-//   MINER               miner SS58 address              ENDPOINT   its https session endpoint
+//   ENDPOINT            the miner's https session endpoint   MINER   optional miner SS58 address (read from the miner when empty)
 //   MODEL               model slug, e.g. qwen/qwen3-14b
 //   SEND                "true" = pay                    TURNS      number of turns (default 11)
-//   ESCROW_FLOP         escrow ceiling of ONE channel in FLOP (default 0.6)
+//   ESCROW_FLOP         escrow ceiling of ONE channel in FLOP (default 1.2); MIN_ESCROW_FLOP optional miner minimum
 //   MAX_TOKENS          completion tokens per turn (default 1024)
 //   TABLE_CHARS_MT      size of the table in the first turn (default 8000 characters)
 // Output lines: "MULTI OK ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
 import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
-import { cryptoWaitReady, mnemonicValidate } from "@polkadot/util-crypto";
+import { cryptoWaitReady, mnemonicValidate, encodeAddress } from "@polkadot/util-crypto";
 import { hexToU8a, u8aToHex } from "@polkadot/util";
 import * as sdk from "@flop-labs/sdk";
 import { mkdirSync } from "node:fs";
@@ -24,11 +24,12 @@ import { mkdirSync } from "node:fs";
 const env = process.env;
 const int = (v, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : d; };
 const SEND = env.SEND === "true";
-const MINER = (env.MINER || "").trim();
+let MINER = (env.MINER || "").trim(); // optional: taken from the miner's own info proof when empty
 const ENDPOINT = (env.ENDPOINT || "").trim().replace(/\/+$/, "");
 const MODEL = (env.MODEL || "").trim();
 const TURNS = Math.min(40, int(env.TURNS, 11));
-const ESCROW_FLOP = Number(env.ESCROW_FLOP || 0.6);
+const ESCROW_FLOP = Number(env.ESCROW_FLOP || 1.2); // ceiling of one channel; raised to the miner's own minimum when that is higher
+const MIN_ESCROW_ENV = Number(env.MIN_ESCROW_FLOP || 0); // optional: the miner's minimum when its offer cannot be read
 const MAX_TOKENS = int(env.MAX_TOKENS, 1024);
 const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
 const WINDOW_SEC = int(env.WINDOW_SEC, 1200);
@@ -122,12 +123,14 @@ async function identityFromRegistry(api) {
   return out;
 }
 
+let PROOF_ACCOUNT = null;
 async function buildIdentity(api, cc) {
   let mi = {};
   try {
     const req = await cc.requestSessionInfoProof(ENDPOINT);
     const p = (req.proof && req.proof.proof) || req.proof || {};
     console.log("info proof keys: " + Object.keys(p || {}).join(", "));
+    if (typeof p.account_id === "string") PROOF_ACCOUNT = p.account_id;
     mi = p.model_identity || p.modelIdentity || {};
     console.log("proof model_identity: " + short(jsonSafe(mi), 600));
   } catch (e) { console.log("info proof request failed: " + short(e && e.message ? e.message : e, 200)); }
@@ -158,8 +161,22 @@ async function buildIdentity(api, cc) {
   return id;
 }
 
+// The miner's own signed offer (POST /session/offer): its minimum escrow and turn limit. One call; the answer is only read.
+function rawOrFlop(v) { const t = String(v).replace(/,/g, "").trim(); return t.includes(".") ? BigInt(Math.round(Number(t) * 1e6)) * 10n ** 12n : BigInt(t); }
+async function probeOffer() {
+  try {
+    const res = await fetch(ENDPOINT + "/session/offer", { method: "POST", headers: { "content-type": "application/json", accept: "application/json", "user-agent": "flop-testnet-agent/1.0" }, body: "{}", signal: AbortSignal.timeout(10000) });
+    const text = await res.text();
+    let j = null; try { j = JSON.parse(text); } catch {}
+    console.log(`offer probe: HTTP ${res.status} ${short(text, 260)}`);
+    const o = j && ((j.offer && typeof j.offer === "object" ? j.offer : null) || (Array.isArray(j.data) && j.data[0] && j.data[0].offer) || (j.minEscrow != null ? j : null));
+    if (res.status !== 200 || !o || o.minEscrow == null) return null;
+    return { minEscrow: rawOrFlop(o.minEscrow), maxTurns: Number(o.maxTurns || 0), maxDuration: Number(o.maxDuration || 0) };
+  } catch (e) { console.log("offer probe failed: " + short(e && e.message ? e.message : e, 160)); return null; }
+}
+
 async function main() {
-  if (!MINER || !ENDPOINT || !MODEL) stop("MINER, ENDPOINT and MODEL are required (copy them from a spend log line: miner address, host, model)");
+  if (!ENDPOINT || !ENDPOINT || !MODEL) stop("ENDPOINT and MODEL are required (the host of a miner that settled for you, and its model)");
   if (!/^https:\/\//.test(ENDPOINT)) stop("ENDPOINT must start with https://");
   const phrase = (env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
   if (!phrase) stop("AGENT_WALLET_SEED is not set");
@@ -182,6 +199,24 @@ async function main() {
   const modelIdentity = await buildIdentity(api, cc);
   if (!modelIdentity) { await api.disconnect(); stop("could not build the miner's model identity (see the lines above); nothing was bought"); }
 
+  if (PROOF_ACCOUNT) {
+    const fromProof = encodeAddress(hexToU8a(PROOF_ACCOUNT.startsWith("0x") ? PROOF_ACCOUNT : "0x" + PROOF_ACCOUNT), 42);
+    if (MINER && MINER !== fromProof) { await api.disconnect(); stop(`MINER ${MINER} is not the account this endpoint proves (${fromProof}); nothing was bought`); }
+    MINER = fromProof;
+  }
+  if (!MINER) { await api.disconnect(); stop("the miner address could not be read from the miner; set MINER"); }
+  console.log("miner address: " + MINER);
+
+  // the escrow floor: this miner refuses (HTTP 402) a channel below its own minimum, and the channel is then only refunded after its window
+  const offer = await probeOffer();
+  let floor = offer ? offer.minEscrow : 0n;
+  if (MIN_ESCROW_ENV > 0) floor = floor > flopToPlanck(MIN_ESCROW_ENV) ? floor : flopToPlanck(MIN_ESCROW_ENV);
+  if (floor === 0n) { floor = flopToPlanck(1.0); console.log("the miner's minimum escrow is unknown: using 1.0 FLOP"); }
+  let ceiling = flopToPlanck(ESCROW_FLOP);
+  if (floor > ceiling) { ceiling = (floor * 105n) / 100n; console.log(`the miner's minimum ${fmtFlop(floor)} FLOP is above ESCROW_FLOP: ceiling raised to ${fmtFlop(ceiling)} FLOP`); }
+  console.log(`escrow floor ${fmtFlop(floor)} FLOP, ceiling ${fmtFlop(ceiling)} FLOP` + (offer ? `; its offer allows ${offer.maxTurns} turns` : ""));
+  if (offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) console.log(`warning: the offer allows only ${offer.maxTurns} turns, fewer than ${TURNS}: the session would have to open another channel`);
+
   const dir = ".flop-journal";
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const journal = new cc.FileSpendJournal(dir, genesis, pair.address);
@@ -192,9 +227,10 @@ async function main() {
     api, submitter, journal,
     miner: MINER, endpoint: ENDPOINT, modelIdentity,
     windowSeconds: WINDOW_SEC, maxLockSeconds: LOCK_SEC,
-    maxChannelPlanck: flopToPlanck(ESCROW_FLOP),
+    maxChannelPlanck: ceiling,
+    minChannelPlanck: floor,
     topUpPlanck: "required",
-    budgetPlanck: flopToPlanck(ESCROW_FLOP * 2), // one channel, and at most one rollover
+    budgetPlanck: ceiling * 2n, // one channel, and at most one rollover
     maxFeeMultiplierRaw: BigInt(Math.round(MAX_MULT * 1000)) * 10n ** 15n,
     maxTurns: Math.max(TURNS + 1, 2),
     worstCaseTurnGn: (envelope) => {
@@ -218,7 +254,11 @@ async function main() {
   const printReport = (label, r) => {
     if (!r) return;
     console.log(`${label}: debited ${fmtFlop(r.debited || 0n)} FLOP; unresolved ${(r.unresolved || []).length}; channels ${(r.channels || []).length}`);
-    for (const c of r.channels || []) { noteChannel(c.channelId || c.id); console.log("  " + short(jsonSafe(c), 260)); }
+    for (const c of r.channels || []) {
+      noteChannel(c.channel || c.channelId || c.id);
+      const safe = Object.fromEntries(Object.entries(c).filter(([k]) => !/seed|secret|key|mnemonic/i.test(k))); // private session material is never printed
+      console.log("  " + short(jsonSafe(safe), 300));
+    }
   };
 
   // what an earlier run left in the journal
