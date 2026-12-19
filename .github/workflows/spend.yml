@@ -121,6 +121,7 @@ jobs:
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
           LOOP_MAX_SEC: ${{ vars.LOOP_MAX_SEC }}
+          MAX_FAIL_PASSES: ${{ vars.MAX_FAIL_PASSES }}
           HEALTHY_RATIO: ${{ vars.HEALTHY_RATIO }}
           HEALTHY_MIN_PAID: ${{ vars.HEALTHY_MIN_PAID }}
         run: |
@@ -129,6 +130,7 @@ jobs:
           # A channel that needs minutes for its refund is kept and refunded by a later pass (nobody idles); the last step waits for the rest.
           LOOP_SEC="${LOOP_MAX_SEC:-18000}"
           limit="${MAX_CHAIN_PER_DAY:-100}"
+          MAXF="${MAX_FAIL_PASSES:-8}"   # failing passes in a row before this job hands over to a fresh one
           start=$(date +%s)
           : > handoff.txt
           oks=0; unknown=0; nofunds=0; burn=0; fails=0; passes=0; code=0
@@ -140,6 +142,7 @@ jobs:
             fi
             passes=$((passes+1))
             echo "=== pass $passes (about $(( remaining / 60 )) min of loop time left)"
+            rm -f .spend-state.json   # the fee-burn budget starts fresh in every pass (escrow that is locked or already paid is not a burned fee)
             REFUND_NOWAIT=1 node spend.mjs 2>&1 | tee out.txt
             code=${PIPESTATUS[0]}
             if [ "$SEND" != "true" ]; then exit $code; fi
@@ -163,7 +166,12 @@ jobs:
             fails=$((fails+1))
             if grep -qE '^STOP: open outcome unknown' out.txt; then unknown=1; cp out.txt unknown.txt; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
-            if grep -q 'fee burn limit reached' out.txt; then burn=1; break; fi
+            if grep -q 'fee burn limit reached' out.txt; then
+              echo "this pass reached its fee burn limit; the next pass starts with a new budget"
+              if [ "$fails" -ge "$MAXF" ]; then break; fi
+              sleep 60
+              continue
+            fi
             # the network is too expensive right now: wait here (nothing is lost) instead of burning fees on sessions that fail
             if grep -qE 'fee multiplier is above the ceiling|cannot read the network open fee|above the limit' out.txt; then
               echo "network fee too high: waiting 10 minutes inside this run"
@@ -171,8 +179,8 @@ jobs:
               fails=0
               continue
             fi
-            if [ "$fails" -ge 6 ]; then
-              echo "6 passes in a row without a settled session: handing over"
+            if [ "$fails" -ge "$MAXF" ]; then
+              echo "$MAXF passes in a row without a settled session: handing over"
               break
             fi
             sleep 30
