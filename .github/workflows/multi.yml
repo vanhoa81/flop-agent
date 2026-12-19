@@ -10,8 +10,9 @@ on:
         type: choice
         options: ["false", "true"]
       miner:
-        description: "Miner SS58 address (copy it from a spend log: the full address of a miner that settled)"
-        required: true
+        description: "Optional: miner SS58 address (empty = read from the miner itself)"
+        required: false
+        default: ""
       endpoint:
         description: "That miner's https session endpoint, e.g. https://s3.v7k2m9x4.flop.surf.computer"
         required: true
@@ -24,9 +25,9 @@ on:
         required: true
         default: "11"
       escrow_flop:
-        description: "Escrow ceiling of the one channel (FLOP)"
+        description: "Escrow ceiling of the one channel (FLOP); raised to the miner's own minimum when that is higher"
         required: true
-        default: "0.6"
+        default: "1.2"
       max_tokens:
         description: "Completion tokens per turn"
         required: true
@@ -87,6 +88,24 @@ jobs:
           echo "---- channels seen (hand any that is not settled to the recover workflow):"
           grep '^CHANNEL: ' out.txt | sort -u
           exit $code
+
+      - name: Refund channels the journal marked orphaned (needs recover.mjs in the repo root)
+        if: always()
+        timeout-minutes: 45
+        env:
+          AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
+          SEND: "true"
+        run: |
+          set +e
+          if [ ! -f out.txt ]; then exit 0; fi
+          chs=$(grep '"state":"orphaned"' out.txt | grep -oE '"channel":"0x[0-9a-fA-F]{64}"' | grep -oE '0x[0-9a-fA-F]{64}' | sort -u)
+          if [ -z "$chs" ]; then echo "no orphaned channel"; exit 0; fi
+          if [ ! -f recover.mjs ]; then echo "recover.mjs is not in the repo: refund these with the recover workflow: $chs"; exit 0; fi
+          for ch in $chs; do
+            echo "=== refunding $ch"
+            CHANNEL="$ch" node recover.mjs 2>&1 | tail -25
+          done
+          exit 0
 
       - name: Save the journal
         if: always()
