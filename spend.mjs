@@ -110,6 +110,7 @@ const PROMPTS = [
 // table of numbers costs about 1.7 characters per token: 30000 characters is about 18 thousand tokens, inside a 32 thousand context.
 // After a session that got no answer the next table is a quarter smaller (tableScale), in case the table was too big for that miner.
 let tableScale = 1;
+const TABLE_SCALE_MIN = Math.min(1, Math.max(0.25, Number(process.env.TABLE_SCALE_MIN || 1))); // 1 = never shrink; lower it only to allow shrinking after failures
 const TABLE_CHARS = Math.max(2000, Math.floor(Number(process.env.TABLE_CHARS || 30000)));
 const buildTable = () => {
   const regions = ["North", "South", "East", "West", "Central"];
@@ -165,14 +166,18 @@ const NOWAIT = process.env.REFUND_NOWAIT === "1";   // do not wait for the chain
 const DRAIN_ONLY = process.env.DRAIN_ONLY === "1";  // only refund the pending channels (waiting as long as needed), then exit
 function loadPending() { try { const a = JSON.parse(readFileSync(PENDING_FILE, "utf8")); return Array.isArray(a) ? a : []; } catch { return []; } }
 function savePending(a) { try { writeFileSync(PENDING_FILE, JSON.stringify(a)); } catch {} }
-function addPending(cid, verified) { const a = loadPending(); if (!a.some((x) => x.cid === cid)) a.push({ cid, verified: !!verified, t: Date.now() }); savePending(a); }
+function addPending(cid, verified, waitS) { const a = loadPending(); if (!a.some((x) => x.cid === cid)) a.push({ cid, verified: !!verified, t: Date.now(), dueAt: waitS ? Date.now() + waitS * 1000 : 0 }); savePending(a); }
+function setDue(cid, waitS) { savePending(loadPending().map((x) => (x.cid === cid ? { ...x, dueAt: Date.now() + waitS * 1000 } : x))); }
 function dropPending(cid) { savePending(loadPending().filter((x) => x.cid !== cid)); }
 async function drainPending(pair, failedOut) {
   for (const p of loadPending()) {
+    // not due yet: do not even connect, the pass goes on with its sessions; the channel is refunded when its time has come
+    if (NOWAIT && p.dueAt && p.dueAt - Date.now() > 20000) { console.log(`pending channel ${p.cid}: due in about ${Math.round((p.dueAt - Date.now()) / 1000)}s`); continue; }
     const st = await channelName(p.cid);
     const closed = st === "none" || (st && /Closed|Settled/i.test(st));
-    const r = closed ? "gone" : await selfRecover(pair, p.cid, { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S });
-    if (r === "pending") { console.log(`pending channel ${p.cid}: the chain does not allow the refund yet`); continue; }
+    const o = { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S };
+    const r = closed ? "gone" : await selfRecover(pair, p.cid, o);
+    if (r === "pending") { if (o.waitS) setDue(p.cid, o.waitS); console.log(`pending channel ${p.cid}: the chain does not allow the refund yet`); continue; }
     dropPending(p.cid);
     if (r === "failed") { failedOut.push(p.cid); console.log(`pending channel ${p.cid}: the refund failed`); continue; }
     console.log(`pending channel ${p.cid}: ${r}; its escrow is back in the wallet${p.verified ? " (the reply was verified earlier)" : ""}`);
@@ -341,6 +346,7 @@ async function selfRecover(pair, channelHex, opts = {}) {
         const bs = await blockSeconds(a);
         const waitS = Math.min(Math.ceil((deadline + 3 - bestNum) * bs) + 8, 1500);
         if (opts.maxWaitS > 0 && waitS > opts.maxWaitS) {
+          opts.waitS = waitS; // the caller keeps the due time of this channel
           console.log(`channel is ${name}: the refund (${call}) is possible only in about ${waitS}s (block ${deadline}); not waiting here, the recover workflow takes it`);
           await a.disconnect();
           return "pending";
@@ -509,7 +515,35 @@ async function proof(c) {
   if (r.status !== 200 || typeof slug !== "string" || !slug) return null;
   const ready = r.json?.ready ?? p?.ready;
   if (ready === false) return null; // the miner says it is not ready
-  return { ...c, slug };
+  return { ...c, slug, _info: r.json };
+}
+
+// A status field that says "not connected / not synced / not ready" in the miner's answer.
+function offlineFlag(o, depth = 0) {
+  if (!o || typeof o !== "object" || depth > 2) return null;
+  for (const [k, v] of Object.entries(o)) {
+    if (v === false && /connect|sync|online|healthy|ready|alive/i.test(k)) return k;
+    if (v && typeof v === "object") { const f = offlineFlag(v, depth + 1); if (f) return f; }
+  }
+  return null;
+}
+// Right before a channel is opened: the miner must answer TWICE, a few seconds apart, quickly and without any "not ready" flag.
+const LIVE_GAP_MS = Number(process.env.LIVE_GAP_SEC || 3) * 1000;
+const LIVE_MAX_MS = Number(process.env.LIVE_MAX_MS || 6000);
+async function liveCheck(c) {
+  let last = null;
+  for (let i = 0; i < 2; i++) {
+    const t = Date.now();
+    const p = await proof(c);
+    const ms = Date.now() - t;
+    if (!p) { console.log(`live check ${i + 1}/2: ${c.miner.slice(0, 8)}... gave no valid answer`); return null; }
+    const flag = offlineFlag(p._info);
+    if (flag) { console.log(`live check ${i + 1}/2: ${c.miner.slice(0, 8)}... reports ${flag}=false`); return null; }
+    if (ms > LIVE_MAX_MS) { console.log(`live check ${i + 1}/2: ${c.miner.slice(0, 8)}... answered in ${ms} ms (limit ${LIVE_MAX_MS})`); return null; }
+    last = p;
+    if (i === 0) await sleep(LIVE_GAP_MS);
+  }
+  return last;
 }
 
 async function capacityOk(api, miner) {
@@ -932,8 +966,8 @@ async function main() {
       }
 
       // re-check that the miner still answers and is ready, right before paying
-      const again = await proof(c);
-      if (!again) { console.log(`skipping ${c.miner.slice(0, 8)}...: not ready any more (info-proof failed just now)`); continue; }
+      const again = await liveCheck(c);
+      if (!again) { console.log(`skipping ${c.miner.slice(0, 8)}...: not connected or not ready (live check failed just now)`); continue; }
       c.slug = again.slug;
 
       attempts++;
@@ -963,7 +997,7 @@ async function main() {
         } else {
           markBad(c, (stormy || bigM) ? "fail" : "slow", m.verifiedSecs);
           console.log(`remembering ${c.miner.slice(0, 8)}... as ${(stormy || bigM) ? "failed (a few hours)" : "slow"} (no answer in time)`);
-          tableScale = Math.max(0.25, tableScale * 0.75);
+          tableScale = Math.max(TABLE_SCALE_MIN, tableScale * 0.75); // default 1: the prompt is never made smaller (a short prompt = few G_n)
         }
         stuck.push({ cid: m.cid, c, esc, verified: !!m.verified, verifiedSecs: m.verifiedSecs });
         committed += esc;
@@ -992,8 +1026,9 @@ async function main() {
       for (const sc of stuck) {
         const st = await channelName(sc.cid);
         const closed = st === "none" || (st && /Closed|Settled/i.test(st));
-        const r = closed ? "gone" : await selfRecover(pair, sc.cid, { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S });
-        if (r === "pending" && NOWAIT) { addPending(sc.cid, sc.verified); console.log(`channel ${sc.cid} cannot be refunded yet; kept for the next pass (no waiting)`); continue; }
+        const ro = { maxWaitS: NOWAIT ? 20 : REFUND_MAX_WAIT_S };
+        const r = closed ? "gone" : await selfRecover(pair, sc.cid, ro);
+        if (r === "pending" && NOWAIT) { addPending(sc.cid, sc.verified, ro.waitS); console.log(`channel ${sc.cid} cannot be refunded yet; kept for the next pass (no waiting)`); continue; }
         if (r === "failed" || r === "pending") { unresolved.push(sc); console.log(r === "pending" ? `channel ${sc.cid} cannot be refunded yet; left for the recover workflow` : `channel ${sc.cid} could not be refunded`); continue; }
         if (r === "gone" && sc.verified) {
           paid.push({ c: sc.c, esc: sc.esc, m: { verifiedSecs: sc.verifiedSecs, result: { channelId: sc.cid, settleTx: "(settled after waiting)", reply: "(reply verified earlier)" } } });
