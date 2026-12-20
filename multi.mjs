@@ -13,7 +13,6 @@
 //   ENDPOINT / MODEL / MINER      manual target (the miner address is read from the miner itself when empty)
 //   MULTI_TURNS (11)              turns in the one channel
 //   MULTI_MAX_ESCROW_FLOP (1.5)   most one channel may lock; a miner whose own minimum is higher is skipped (auto) or the ceiling is raised (manual)
-//   MULTI_BUDGET_FLOP (200)       lifetime budget the SDK journal allows (the journal is cached between runs and only grows, so keep it large)
 //   MULTI_MAX_TOKENS (1024)       completion tokens per turn        TABLE_CHARS_MT (8000)   size of the table in turn 1
 //   MULTI_MAX_TRIES (10)          miners looked at per run          RESERVE_FLOP (3)        FLOP kept free for refund fees
 // Output lines: "SPEND OK ..." / "SOFT STOP: ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
@@ -34,16 +33,16 @@ const MINER_ENV = (env.MINER || "").trim();
 const AUTO = !ENDPOINT;
 const TURNS = Math.min(40, int(env.MULTI_TURNS || env.TURNS, 11));
 const MAX_ESCROW_FLOP = num(env.MULTI_MAX_ESCROW_FLOP || env.ESCROW_FLOP, 1.5);
-const BUDGET_FLOP = num(env.MULTI_BUDGET_FLOP, 200); // lifetime budget for the SDK journal (never the real spending limit: the wallet checks below do that)
 const MIN_ESCROW_ENV = num(env.MIN_ESCROW_FLOP, 0);
 const MAX_TOKENS = int(env.MULTI_MAX_TOKENS, 1024);
 const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
 const WINDOW_SEC = int(env.WINDOW_SEC, 1200);
 const LOCK_SEC = int(env.MAX_LOCK_SEC, 1800);
 const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 150);
-// Worst-case G_n per token (prompt + completion). LongSession compares turn size x this value with what the channel can settle at the miner's
-// capacity-reservation rate (e.g. 742 G_n/s x 1200 blocks = 890400). 400 was too high (needed 1549200); real turns used 230k-350k G_n, so 150 is still a safe margin.
-const GN_PER_TOKEN = BigInt(int(env.GN_PER_TOKEN, 150));
+const GN_PER_TOKEN_ENV = env.GN_PER_TOKEN ? BigInt(int(env.GN_PER_TOKEN, 100)) : 0n;
+// upper bound of G_n per token (prompt + completion), only used to size the escrow check; a 14b model measured about 65, so 12 x billions of parameters keeps a wide margin
+const gnPerToken = (model) => { if (GN_PER_TOKEN_ENV) return GN_PER_TOKEN_ENV; const m = String(model).match(/(\d+(?:\.\d+)?)\s*b\b/i); return BigInt(Math.max(60, Math.round(12 * (m ? Number(m[1]) : 14)))); };
+const MAX_OPENS = int(env.MULTI_MAX_OPENS, 1); // channels one session may open: 1 = never roll over to a second channel
 const MAX_MULT = num(env.MAX_FEE_MULTIPLIER, 100);
 const RESERVE_FLOP = num(env.RESERVE_FLOP, 3);
 const MAX_TRIES = int(env.MULTI_MAX_TRIES, 10);
@@ -201,7 +200,11 @@ async function attempt(ctx, t) {
   if (!idr) return skip("its model identity could not be built");
   const miner = idr.account ? encodeAddress(hexToU8a(idr.account.startsWith("0x") ? idr.account : "0x" + idr.account), 42) : (t.miner || "");
   if (!miner) return skip("its address could not be read");
-  if (t.miner && t.miner !== miner) return skip(`the endpoint proves ${miner}, not ${t.miner}`);
+  if (t.miner && t.miner !== miner) {
+    if (!AUTO) return skip(`the endpoint proves ${miner}, not ${t.miner}`);
+    // the public list paired this host with another address; the host's own signed proof decides (LongSession checks it on the chain)
+    console.log(`the list said ${t.miner.slice(0, 8)}..., the endpoint proves ${miner.slice(0, 8)}...: using the address it proves`);
+  }
 
   const po = await probeOffer(t.endpoint);
   const offer = po.offer;
@@ -230,25 +233,26 @@ async function attempt(ctx, t) {
   const journal = new cc.FileSpendJournal(".flop-journal", genesis, pair.address);
   const submitter = new Submitter(api, pair, true); // third argument: wait for finality, which LongSession requires of a spending submitter
   const ac = new AbortController();
+  let opens = 0;
   const cfg = {
     api, submitter, journal,
     miner, endpoint: t.endpoint, modelIdentity: idr.id,
     windowSeconds: WINDOW_SEC, maxLockSeconds: LOCK_SEC,
     maxChannelPlanck: ceiling, minChannelPlanck: floor, topUpPlanck: "required",
-    // The journal is restored from the cache between runs and its "debited" counter only grows (refunded escrow is not subtracted),
-    // so a tight budget (ceiling x 2) is used up after one or two runs. The real protection is the wallet check above
-    // (free >= ceiling x 2 + RESERVE_FLOP), so this is a large lifetime cap that only stops a runaway.
-    budgetPlanck: flopToPlanck(Math.max(BUDGET_FLOP, MAX_ESCROW_FLOP * 2)),
+    budgetPlanck: ceiling * 1000n, // lifetime ceiling of the journal (it counts every channel ever opened); the real limit per run is MAX_OPENS below
     maxFeeMultiplierRaw: BigInt(Math.round(MAX_MULT * 1000)) * 10n ** 15n,
     maxTurns: Math.max(TURNS + 1, 2),
     worstCaseTurnGn: (envelope) => {
       const chars = jsonSafe(envelope.messages || []).length;
-      return (BigInt(Math.ceil(chars / 3)) + BigInt(envelope.max_tokens || MAX_TOKENS)) * GN_PER_TOKEN;
+      return (BigInt(Math.ceil(chars / 3)) + BigInt(envelope.max_tokens || MAX_TOKENS)) * gnPerToken(model);
     },
     turnTimeoutSeconds: TURN_TIMEOUT_SEC,
     indexerUrl: INDEXER,
     turnSignal: ac.signal,
-    beforeSpend: async (kind) => { console.log(`about to spend (${kind})`); },
+    beforeSpend: async (kind) => {
+      console.log(`about to spend (${kind})`);
+      if (/open/i.test(String(kind)) && ++opens > MAX_OPENS) throw new Error(`this session already opened ${MAX_OPENS} channel(s); it will not open another`);
+    },
   };
   let session;
   try { session = await cc.LongSession.open(cfg); }
@@ -267,7 +271,8 @@ async function attempt(ctx, t) {
       console.log("  " + short(jsonSafe(safe), 300));
     }
   };
-  try { report("journal on start", await session.recover()); } catch (e) { console.log("recover on start failed: " + short(e && e.message ? e.message : e, 200)); }
+  let startDebited = 0n;
+  try { const r0 = await session.recover(); startDebited = BigInt(r0.debited || 0n); report("journal on start", r0); } catch (e) { console.log("recover on start failed: " + short(e && e.message ? e.message : e, 200)); }
 
   const table = makeTable(TABLE_CHARS);
   const messages = [{ role: "system", content: SYSTEM }];
@@ -314,10 +319,11 @@ async function attempt(ctx, t) {
   try { rep = await Promise.race([session.close(), new Promise((_, rej) => setTimeout(() => rej(new Error("close took longer than 300s")), 300000))]); }
   catch (e) { console.log("close failed: " + short(e && e.message ? e.message : e, 300)); }
   report("journal after close", rep);
-  const debited = rep ? BigInt(rep.debited || 0n) : 0n;
-  const clean = rep && (rep.unresolved || []).length === 0;
-  console.log(`${done} of ${TURNS} turns verified; total G_n ${sumGn}; voucher about ${(Number(sumGn) * 2e-8).toFixed(4)}; ${Math.round((Date.now() - t0) / 1000)}s`);
-  if (done > 0 && clean) {
+  const debited = rep ? BigInt(rep.debited || 0n) - startDebited : 0n; // this run only
+  const live = rep && (rep.channels || []).find((c) => lastChannel && nc(c.channel || c.channelId || c.id || "") === nc(lastChannel));
+  const settled = !!live && /closed|settled/i.test(String(live.state || ""));
+  console.log(`${done} of ${TURNS} turns verified; total G_n ${sumGn}; voucher about ${(Number(sumGn) * 2e-8).toFixed(4)}; ${Math.round((Date.now() - t0) / 1000)}s; channel ${live ? String(live.state) : "unknown"}`);
+  if (done > 0 && settled) {
     console.log("SPEND OK");
     console.log(`miner: ${miner}`);
     console.log(`spent FLOP: ${fmtFlop(debited)}`);
@@ -325,6 +331,7 @@ async function attempt(ctx, t) {
     console.log(`turns: ${done}; total G_n: ${sumGn}`);
     return { status: "ok", done, sumGn };
   }
+  if (done > 0) console.log(`SESSION NOT SETTLED: ${done} turns were verified but the channel is not closed, so it will be refunded by timeout and its G_n will not count`);
   return { status: debited > 0n ? "cost" : "skip" };
 }
 
