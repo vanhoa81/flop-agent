@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       round:
-        description: "1 = overview, 2 = multi-turn API, 3 = model identity, 4 = the submitter LongSession needs"
+        description: "1 = overview, 2 = multi-turn API, 3 = model identity, 4 = the submitter LongSession needs, 5 = capacity-rate and channel window"
         required: true
-        default: "4"
+        default: "5"
         type: choice
-        options: ["1", "2", "3", "4"]
+        options: ["1", "2", "3", "4", "5"]
 
 permissions:
   contents: read
@@ -30,13 +30,54 @@ jobs:
           npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
           npm ls @flop-labs/sdk --depth=0 || true
 
-      - name: Probe (no wallet, no seed, no chain)
+      - name: Probe rounds 1-4 (no wallet, no seed, no chain)
+        if: inputs.round != '5'
         env:
           ROUND: ${{ inputs.round }}
         run: |
           node probe-sdk.mjs
           {
             echo '### FLOP SDK probe'
+            echo '```'
+            head -c 900000 probe.md
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Probe round 5 - what limits the G_n of one channel (no wallet, no seed, no chain)
+        if: inputs.round == '5'
+        run: |
+          set +e
+          SDK=node_modules/@flop-labs/sdk
+          CC=$SDK/dist/compute-channel
+          {
+            echo "## round 5: SDK version"
+            grep -m1 '"version"' $SDK/package.json
+            echo
+            echo "## 1. LongSession options (long-session.d.ts)"
+            head -n 260 $CC/long-session.d.ts
+            echo
+            echo "## 2. code around the capacity check (long-session.js lines 520-600)"
+            sed -n '520,600p' $CC/long-session.js
+            echo
+            echo "## 3. every mention of capacity-rate / reserves"
+            grep -rn -i -B6 -A10 "capacity-rate\|capacityRate\|capacity-reservation" $SDK/dist --include=*.js | head -150
+            echo
+            echo "## 4. how seconds become blocks (window / lock)"
+            grep -n -i "windowSeconds\|maxLockSeconds\|secondsToBlocks\|blockTime\|BLOCK_SECONDS\|windowBlocks\|durationBlocks" $CC/long-session.js | head -60
+            echo
+            echo "## 5. lifetime budget and rollover"
+            grep -n -i -B3 -A8 "lifetime budget\|rollover\|assertOpeningBudget" $CC/long-session.js | head -120
+            echo
+            echo "## 6. maxTurns"
+            grep -n -i "maxTurns" $CC/long-session.js | head -40
+            echo
+            echo "## 7. readMinerCapacity (what a miner reports)"
+            grep -rn -i -A30 "function readMinerCapacity\|readMinerCapacity =" $SDK/dist --include=*.js | head -80
+          } > probe.md 2>&1
+          wc -l probe.md
+          {
+            echo '### FLOP SDK probe, round 5'
             echo '```'
             head -c 900000 probe.md
             echo
