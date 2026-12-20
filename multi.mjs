@@ -13,6 +13,7 @@
 //   ENDPOINT / MODEL / MINER      manual target (the miner address is read from the miner itself when empty)
 //   MULTI_TURNS (11)              turns in the one channel
 //   MULTI_MAX_ESCROW_FLOP (1.5)   most one channel may lock; a miner whose own minimum is higher is skipped (auto) or the ceiling is raised (manual)
+//   MULTI_BUDGET_FLOP (200)       lifetime budget the SDK journal allows (the journal is cached between runs and only grows, so keep it large)
 //   MULTI_MAX_TOKENS (1024)       completion tokens per turn        TABLE_CHARS_MT (8000)   size of the table in turn 1
 //   MULTI_MAX_TRIES (10)          miners looked at per run          RESERVE_FLOP (3)        FLOP kept free for refund fees
 // Output lines: "SPEND OK ..." / "SOFT STOP: ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
@@ -33,6 +34,7 @@ const MINER_ENV = (env.MINER || "").trim();
 const AUTO = !ENDPOINT;
 const TURNS = Math.min(40, int(env.MULTI_TURNS || env.TURNS, 11));
 const MAX_ESCROW_FLOP = num(env.MULTI_MAX_ESCROW_FLOP || env.ESCROW_FLOP, 1.5);
+const BUDGET_FLOP = num(env.MULTI_BUDGET_FLOP, 200); // lifetime budget for the SDK journal (never the real spending limit: the wallet checks below do that)
 const MIN_ESCROW_ENV = num(env.MIN_ESCROW_FLOP, 0);
 const MAX_TOKENS = int(env.MULTI_MAX_TOKENS, 1024);
 const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
@@ -231,7 +233,10 @@ async function attempt(ctx, t) {
     miner, endpoint: t.endpoint, modelIdentity: idr.id,
     windowSeconds: WINDOW_SEC, maxLockSeconds: LOCK_SEC,
     maxChannelPlanck: ceiling, minChannelPlanck: floor, topUpPlanck: "required",
-    budgetPlanck: ceiling * 2n, // one channel, and at most one rollover
+    // The journal is restored from the cache between runs and its "debited" counter only grows (refunded escrow is not subtracted),
+    // so a tight budget (ceiling x 2) is used up after one or two runs. The real protection is the wallet check above
+    // (free >= ceiling x 2 + RESERVE_FLOP), so this is a large lifetime cap that only stops a runaway.
+    budgetPlanck: flopToPlanck(Math.max(BUDGET_FLOP, MAX_ESCROW_FLOP * 2)),
     maxFeeMultiplierRaw: BigInt(Math.round(MAX_MULT * 1000)) * 10n ** 15n,
     maxTurns: Math.max(TURNS + 1, 2),
     worstCaseTurnGn: (envelope) => {
