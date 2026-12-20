@@ -217,4 +217,33 @@ async function main4() {
   writeFileSync("probe.md", out.join("\n"));
 }
 
-(process.env.ROUND === "4" ? main4() : process.env.ROUND === "3" ? main3() : process.env.ROUND === "2" ? main2() : main()).catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
+// Round 5: how LongSession closes a channel (settlement), when it rolls over, and what the lifetime budget counts.
+async function main5() {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  log(`## ROUND 5: SDK ${pkg.version}`);
+  const p = join(root, "dist/compute-channel/long-session.js");
+  const lines = readFileSync(p, "utf8").split("\n");
+  const method = (name, max) => {
+    const i = lines.findIndex((l) => new RegExp("^    (async )?" + name + "\\(").test(l));
+    if (i < 0) { log(`--- ${name}: not found`); return; }
+    log(`--- ${name} (long-session.js line ${i + 1})`);
+    let n = 0;
+    for (let k = i; k < lines.length && n < max; k++, n++) {
+      if (k > i && /^    (async )?[A-Za-z_]+\(.*\) \{\s*$/.test(lines[k])) break; // the next method
+      log(`${k + 1}: ${lines[k].slice(0, 170)}`);
+    }
+  };
+  for (const [name, max] of [["retire", 120], ["closedAtFinality", 50], ["close", 40], ["servable", 70], ["settleAllowed", 45], ["assertOpeningBudget", 30], ["remainingBudget", 25], ["buy", 60]]) method(name, max);
+  log("--- lines mentioning handoff / pauses / budget constants");
+  lines.forEach((l, i) => { if (/handoffWaitSeconds|pauses|budgetPlanck|budgetDebit|\.debited/.test(l)) log(`${i + 1}: ${l.trim().slice(0, 170)}`); });
+  const chain = join(root, "dist/compute-channel/long-session-chain.js");
+  if (existsSync(chain)) {
+    const cl = readFileSync(chain, "utf8").split("\n");
+    const i = cl.findIndex((l) => /closeCooperative/.test(l));
+    log(`--- long-session-chain.js closeCooperative (line ${i + 1})`);
+    if (i >= 0) cl.slice(i, i + 40).forEach((l, k) => log(`${i + 1 + k}: ${l.slice(0, 170)}`));
+  }
+  writeFileSync("probe.md", out.join("\n"));
+}
+
+(process.env.ROUND === "5" ? main5() : process.env.ROUND === "4" ? main4() : process.env.ROUND === "3" ? main3() : process.env.ROUND === "2" ? main2() : main()).catch((e) => { console.error("PROBE failed:", e && e.message ? e.message : e); process.exit(0); });
