@@ -36,9 +36,13 @@ const MAX_ESCROW_FLOP = num(env.MULTI_MAX_ESCROW_FLOP || env.ESCROW_FLOP, 1.5);
 const MIN_ESCROW_ENV = num(env.MIN_ESCROW_FLOP, 0);
 const MAX_TOKENS = int(env.MULTI_MAX_TOKENS, 1024);
 const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
-const WINDOW_SEC = int(env.WINDOW_SEC, 1200);
-const LOCK_SEC = int(env.MAX_LOCK_SEC, 1800);
-const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 150);
+// A channel can settle at most (the miner's calibrated rate x the time that has passed) of G_n, and never more than rate x window in total.
+// So the window is long (more G_n fit in one channel) and, before it is closed, the SDK waits up to turnTimeoutSeconds for the allowance
+// to catch up with the verified work (150 s was not enough: the channel stayed unsettled and was refunded by timeout, with no G_n counted).
+const WINDOW_SEC = int(env.WINDOW_SEC, 1500);
+const LOCK_SEC = int(env.MAX_LOCK_SEC, 2400);
+const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 420);
+const TURN_RACE_SEC = int(env.TURN_RACE_SEC, 300); // our own limit for one turn, apart from the SDK's setting
 const GN_PER_TOKEN_ENV = env.GN_PER_TOKEN ? BigInt(int(env.GN_PER_TOKEN, 100)) : 0n;
 // upper bound of G_n per token (prompt + completion), only used to size the escrow check; a 14b model measured about 65, so 12 x billions of parameters keeps a wide margin
 const gnPerToken = (model) => { if (GN_PER_TOKEN_ENV) return GN_PER_TOKEN_ENV; const m = String(model).match(/(\d+(?:\.\d+)?)\s*b\b/i); return BigInt(Math.max(60, Math.round(12 * (m ? Number(m[1]) : 14)))); };
@@ -300,7 +304,7 @@ async function attempt(ctx, t) {
       streamed = "";
       const res = await Promise.race([
         session.turn(envelope, { requestId: `multi-${stamp}-${i}`, onText: (x) => { x = String(x); streamed = x.startsWith(streamed) ? x : streamed + x; } }),
-        new Promise((_, rej) => setTimeout(() => { ac.abort(); rej(new Error(`turn ${i + 1} took longer than ${TURN_TIMEOUT_SEC * 2}s`)); }, TURN_TIMEOUT_SEC * 2000)),
+        new Promise((_, rej) => setTimeout(() => { ac.abort(); rej(new Error(`turn ${i + 1} took longer than ${TURN_RACE_SEC}s`)); }, TURN_RACE_SEC * 1000)),
       ]);
       if (res.channelId !== lastChannel) noteChannel(res.channelId);
       lastChannel = res.channelId;
@@ -316,8 +320,12 @@ async function attempt(ctx, t) {
   } catch (e) { console.log("turn failed: " + short(e && e.stack ? e.stack : e, 500)); }
 
   let rep = null;
-  try { rep = await Promise.race([session.close(), new Promise((_, rej) => setTimeout(() => rej(new Error("close took longer than 300s")), 300000))]); }
+  const closeLimit = TURN_TIMEOUT_SEC * 2 + 180;
+  console.log(`closing the channel: the SDK waits until the miner's allowance covers the verified work and the settlement is final (up to about ${closeLimit}s)`);
+  const hb = setInterval(() => console.log("  ... still closing"), 60000);
+  try { rep = await Promise.race([session.close(), new Promise((_, rej) => setTimeout(() => rej(new Error(`close took longer than ${closeLimit}s`)), closeLimit * 1000))]); }
   catch (e) { console.log("close failed: " + short(e && e.message ? e.message : e, 300)); }
+  clearInterval(hb);
   report("journal after close", rep);
   const debited = rep ? BigInt(rep.debited || 0n) - startDebited : 0n; // this run only
   const live = rep && (rep.channels || []).find((c) => lastChannel && nc(c.channel || c.channelId || c.id || "") === nc(lastChannel));
