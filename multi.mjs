@@ -43,7 +43,7 @@ const GN_PER_TOKEN = BigInt(int(env.GN_PER_TOKEN, 400)); // upper bound of G_n p
 const MAX_MULT = num(env.MAX_FEE_MULTIPLIER, 100);
 const RESERVE_FLOP = num(env.RESERVE_FLOP, 3);
 const MAX_TRIES = int(env.MULTI_MAX_TRIES, 10);
-const INDEXER = (env.INDEXER_URL || "https://flopmesh.com").trim();
+const INDEXER = String(env.INDEXER_URL || "https://flopmesh.com").split(",")[0].trim() || "https://flopmesh.com"; // the variable may hold a list: the first one is used
 const RPC_LIST = String(env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
 const PENDING_FILE = ".pending-channels.json";
 const flopToPlanck = (f) => BigInt(Math.round(f * 1e6)) * 10n ** 12n;
