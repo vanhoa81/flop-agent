@@ -68,6 +68,11 @@ jobs:
           restore-keys: |
             flop-journal-
 
+      - name: Remove stale journal locks (only one job uses the wallet at a time)
+        run: |
+          mkdir -p ~/.flop/payers .flop-journal
+          find ~/.flop/payers .flop-journal -iname '*lock*' -type f -print -delete 2>/dev/null || true
+
       - name: Multi-turn session
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
@@ -75,9 +80,9 @@ jobs:
           MINER: ${{ inputs.miner }}
           ENDPOINT: ${{ inputs.endpoint }}
           MODEL: ${{ inputs.model }}
-          TURNS: ${{ inputs.turns }}
-          ESCROW_FLOP: ${{ inputs.escrow_flop }}
-          MAX_TOKENS: ${{ inputs.max_tokens }}
+          MULTI_TURNS: ${{ inputs.turns }}
+          MULTI_MAX_ESCROW_FLOP: ${{ inputs.escrow_flop }}
+          MULTI_MAX_TOKENS: ${{ inputs.max_tokens }}
           MAX_FEE_MULTIPLIER: ${{ vars.MAX_FEE_MULTIPLIER }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
@@ -103,7 +108,7 @@ jobs:
           if [ ! -f recover.mjs ]; then echo "recover.mjs is not in the repo: refund these with the recover workflow: $chs"; exit 0; fi
           for ch in $chs; do
             echo "=== refunding $ch"
-            CHANNEL="$ch" node recover.mjs 2>&1 | tail -25
+            CHANNEL="$ch" timeout 1700 node recover.mjs 2>&1   # streamed live, so the waiting is visible
           done
           exit 0
 
