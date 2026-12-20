@@ -42,7 +42,7 @@ const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
 const WINDOW_SEC = int(env.WINDOW_SEC, 1500);
 const LOCK_SEC = int(env.MAX_LOCK_SEC, 2400);
 const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 420);
-const TURN_RACE_SEC = int(env.TURN_RACE_SEC, 300); // our own limit for one turn, apart from the SDK's setting
+const TURN_RACE_SEC = int(env.TURN_RACE_SEC, 600); // a safety net only: the SDK's own turn timeout (turnTimeoutSeconds) acts first. The first turn also includes opening the channel
 const GN_PER_TOKEN_ENV = env.GN_PER_TOKEN ? BigInt(int(env.GN_PER_TOKEN, 100)) : 0n;
 // upper bound of G_n per token (prompt + completion), only used to size the escrow check; a 14b model measured about 65, so 12 x billions of parameters keeps a wide margin
 const gnPerToken = (model) => { if (GN_PER_TOKEN_ENV) return GN_PER_TOKEN_ENV; const m = String(model).match(/(\d+(?:\.\d+)?)\s*b\b/i); return BigInt(Math.max(60, Math.round(12 * (m ? Number(m[1]) : 14)))); };
@@ -59,6 +59,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jsonSafe = (v) => JSON.stringify(v, (k, x) => (typeof x === "bigint" ? x.toString() : x instanceof Uint8Array ? `0x${Buffer.from(x).toString("hex").slice(0, 16)}…` : x));
 const short = (s, n = 300) => String(s).replace(/\s+/g, " ").slice(0, n);
 const hostOf = (u) => { try { return new URL(u).hostname; } catch { return String(u); } };
+// Race a promise against a time limit; the timer is always cleared. (The old version left its timer running: it fired after the turn
+// had succeeded and aborted the shared signal, which killed the next turn and the settlement.)
+function withTimeout(promise, ms, label) {
+  let timer;
+  const limit = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${label} took longer than ${Math.round(ms / 1000)}s`)), ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
 function stop(msg, code = 1) { console.error("MULTI STOP: " + msg); process.exit(code); }
 
 // ---- channels that still need a refund: the same file the spend agent keeps, so its passes refund them when due ----
@@ -236,7 +243,6 @@ async function attempt(ctx, t) {
   mkdirSync(".flop-journal", { recursive: true, mode: 0o700 });
   const journal = new cc.FileSpendJournal(".flop-journal", genesis, pair.address);
   const submitter = new Submitter(api, pair, true); // third argument: wait for finality, which LongSession requires of a spending submitter
-  const ac = new AbortController();
   let opens = 0;
   const cfg = {
     api, submitter, journal,
@@ -252,9 +258,8 @@ async function attempt(ctx, t) {
     },
     turnTimeoutSeconds: TURN_TIMEOUT_SEC,
     indexerUrl: INDEXER,
-    turnSignal: ac.signal,
     beforeSpend: async (kind) => {
-      console.log(`about to spend (${kind})`);
+      console.log(`about to spend (${kind}) [+${Math.round((Date.now() - tStart) / 1000)}s]`);
       if (/open/i.test(String(kind)) && ++opens > MAX_OPENS) throw new Error(`this session already opened ${MAX_OPENS} channel(s); it will not open another`);
     },
   };
@@ -278,6 +283,7 @@ async function attempt(ctx, t) {
   let startDebited = 0n;
   try { const r0 = await session.recover(); startDebited = BigInt(r0.debited || 0n); report("journal on start", r0); } catch (e) { console.log("recover on start failed: " + short(e && e.message ? e.message : e, 200)); }
 
+  const tStart = Date.now();
   const table = makeTable(TABLE_CHARS);
   const messages = [{ role: "system", content: SYSTEM }];
   const makeEnvelope = (userText) => ({ version: "flop.chat-turn.v2", model, messages: [...messages, { role: "user", content: userText }], max_tokens: MAX_TOKENS });
@@ -302,10 +308,9 @@ async function attempt(ctx, t) {
       const userText = i === 0 ? firstUser : `Question ${i + 1}: ${QUESTIONS[i % QUESTIONS.length]}`;
       const envelope = makeEnvelope(userText);
       streamed = "";
-      const res = await Promise.race([
+      const res = await withTimeout(
         session.turn(envelope, { requestId: `multi-${stamp}-${i}`, onText: (x) => { x = String(x); streamed = x.startsWith(streamed) ? x : streamed + x; } }),
-        new Promise((_, rej) => setTimeout(() => { ac.abort(); rej(new Error(`turn ${i + 1} took longer than ${TURN_RACE_SEC}s`)); }, TURN_RACE_SEC * 1000)),
-      ]);
+        TURN_RACE_SEC * 1000, `turn ${i + 1}`);
       if (res.channelId !== lastChannel) noteChannel(res.channelId);
       lastChannel = res.channelId;
       const rc = res.receipt || {};
@@ -323,7 +328,7 @@ async function attempt(ctx, t) {
   const closeLimit = TURN_TIMEOUT_SEC * 2 + 180;
   console.log(`closing the channel: the SDK waits until the miner's allowance covers the verified work and the settlement is final (up to about ${closeLimit}s)`);
   const hb = setInterval(() => console.log("  ... still closing"), 60000);
-  try { rep = await Promise.race([session.close(), new Promise((_, rej) => setTimeout(() => rej(new Error(`close took longer than ${closeLimit}s`)), closeLimit * 1000))]); }
+  try { rep = await withTimeout(session.close(), closeLimit * 1000, "close"); }
   catch (e) { console.log("close failed: " + short(e && e.message ? e.message : e, 300)); }
   clearInterval(hb);
   report("journal after close", rep);
