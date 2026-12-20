@@ -145,6 +145,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SESSION_MODE: ${{ inputs.session_mode || vars.SESSION_MODE || 'multi' }}
           MULTI_TURNS: ${{ vars.MULTI_TURNS }}
+          REFUND_MAX_WAIT_SEC: ${{ vars.REFUND_MAX_WAIT_SEC }}
           MULTI_MAX_TOKENS: ${{ vars.MULTI_MAX_TOKENS }}
           MULTI_MAX_ESCROW_FLOP: ${{ vars.MULTI_MAX_ESCROW_FLOP }}
           MULTI_MAX_TRIES: ${{ vars.MULTI_MAX_TRIES }}
