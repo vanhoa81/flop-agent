@@ -41,7 +41,9 @@ const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
 const WINDOW_SEC = int(env.WINDOW_SEC, 1200);
 const LOCK_SEC = int(env.MAX_LOCK_SEC, 1800);
 const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 150);
-const GN_PER_TOKEN = BigInt(int(env.GN_PER_TOKEN, 400)); // upper bound of G_n per token (prompt + completion), only to size the escrow check
+// Worst-case G_n per token (prompt + completion). LongSession compares turn size x this value with what the channel can settle at the miner's
+// capacity-reservation rate (e.g. 742 G_n/s x 1200 blocks = 890400). 400 was too high (needed 1549200); real turns used 230k-350k G_n, so 150 is still a safe margin.
+const GN_PER_TOKEN = BigInt(int(env.GN_PER_TOKEN, 150));
 const MAX_MULT = num(env.MAX_FEE_MULTIPLIER, 100);
 const RESERVE_FLOP = num(env.RESERVE_FLOP, 3);
 const MAX_TRIES = int(env.MULTI_MAX_TRIES, 10);
