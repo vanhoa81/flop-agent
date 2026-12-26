@@ -155,6 +155,15 @@ async function main() {`],
   // chỉ tính là phiên tốn tiền khi có channel MỚI bị kẹt (chưa đóng)
   ["status: opens > 0 && !/finalized head is|nothing sent/i.test(stopWhy) ? \"cost\" : \"skip\"",
    "status: (closeFailed && lastChannel) || ((rep && rep.channels) || []).some((c) => !/closed|settled/i.test(String(c.state || \"\")) && !(session.__old && session.__old.has(String(c.channel || c.channelId || c.id)))) ? \"cost\" : \"skip\""],
+  // PARALLEL=1: khi phiên đầu bắt đầu chờ chốt, mở thêm MỘT phiên thứ hai (miner khác, sổ ghi riêng)
+  ["import { homedir } from \"node:os\";", "import { homedir } from \"node:os\";\nimport { spawn } from \"node:child_process\";\nlet childDone = null;"],
+  ["mkdirSync(\".flop-journal\", { recursive: true, mode: 0o700 });", "mkdirSync(env.JOURNAL_DIR || \".flop-journal\", { recursive: true, mode: 0o700 });"],
+  ["new cc.FileSpendJournal(\".flop-journal\",", "new cc.FileSpendJournal(env.JOURNAL_DIR || \".flop-journal\","],
+  ["async function attempt(ctx, t) {", "async function attempt(ctx, t) {\n  if (env.SKIP_HOST && hostOf(t.endpoint) === env.SKIP_HOST) return { status: \"skip\", transient: false };"],
+  ["let ck = loadCkpt();", "let ck = env.CHILD ? null : loadCkpt();"],
+  ["if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);",
+   "if (env.PARALLEL === \"1\" && !env.CHILD && !childDone && done > 0 && !live.gaveUp) {\n    console.log(\"PARALLEL: starting a second session while this one waits\");\n    const p = spawn(process.execPath, [\"multi.mjs\"], { stdio: \"inherit\", env: { ...env, CHILD: \"1\", JOURNAL_DIR: \".flop-journal-b\", SKIP_HOST: host } });\n    childDone = new Promise((r) => { p.on(\"exit\", r); p.on(\"error\", r); });\n  }\n  if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);"],
+  ["main().then(() => process.exit(0))", "main().then(async () => { await childDone; process.exit(0); })"],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
