@@ -31,7 +31,7 @@ const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd
 const RPC_HTTP = "https://testnet.flop.network/";
 const RPC_WS = "wss://testnet.flop.network";
 // Public RPCs (same Testnet, the genesis is checked on every connection). The first is the main one; after a dropped websocket the next connections use the next one.
-const RPC_LIST = String(process.env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
+const RPC_LIST = String(process.env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
 let rpcIdx = 0;
 const rpcNow = () => RPC_LIST[rpcIdx % RPC_LIST.length];
 const EXPLORER = "https://testnet.flopscan.io/api/miners/";
@@ -259,7 +259,9 @@ const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALA
 const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
-  const provider = new WsProvider(rpcNow(), 2500, {}, 20000);
+  // one provider that knows every endpoint: after a drop the library reconnects to the next one by itself
+  const start = rpcIdx % RPC_LIST.length;
+  const provider = new WsProvider(RPC_LIST.length > 1 ? [...RPC_LIST.slice(start), ...RPC_LIST.slice(0, start)] : RPC_LIST[0], 2500, {}, 20000);
   provider.on("disconnected", () => { wsDrops++; });
   let timer;
   try {
