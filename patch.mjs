@@ -34,7 +34,7 @@ patch("spend.mjs", [
   ["if (r === \"failed\" || r === \"pending\") {", "if (r === \"uneconomic\") continue;\n        if (r === \"failed\" || r === \"pending\") {"],
   // chế độ nhiều lượt: bỏ miner hay bị hoàn tiền / quá hạn (dưới 80% phiên được trả, hoặc hơn 2 lỗi trong 10 phiên gần nhất)
   ["const out = list.slice(0, 30).map(",
-   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 30).map("],
+   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 150).map("],
 ]);
 
 patch("multi.mjs", [
@@ -164,6 +164,26 @@ async function main() {`],
   ["if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);",
    "if (env.PARALLEL === \"1\" && !env.CHILD && !childDone && done > 0 && !live.gaveUp) {\n    console.log(\"PARALLEL: starting a second session while this one waits\");\n    const p = spawn(process.execPath, [\"multi.mjs\"], { stdio: \"inherit\", env: { ...env, CHILD: \"1\", JOURNAL_DIR: \".flop-journal-b\", SKIP_HOST: host } });\n    childDone = new Promise((r) => { p.on(\"exit\", r); p.on(\"error\", r); });\n  }\n  if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);"],
   ["main().then(() => process.exit(0))", "main().then(async () => { await childDone; process.exit(0); })"],
+  // thêm miner từ các danh sách cộng đồng (chỉ lấy địa chỉ; miner vẫn được kiểm tra bằng chính bằng chứng của nó)
+  ["const prefer = AUTO && !resumeOnly", String.raw`if (AUTO && !resumeOnly) {
+    const feeds = String(env.MINER_FEEDS || "https://flop-miner-doctor.vercel.app/api/v1/pick?limit=100 https://feed.chaindeai.org/api/pick?model=qwen/qwen3-14b").split(/\s+/).filter(Boolean);
+    const seen = new Set(targets.map((t) => hostOf(t.endpoint)));
+    for (const url of feeds) {
+      let added = 0;
+      try {
+        const j = await (await fetch(url, { signal: AbortSignal.timeout(20000) })).json();
+        const walk = (o) => {
+          if (!o || typeof o !== "object") return;
+          const e = o.endpoint, m = String(o.model || (o.offer && o.offer.model) || "qwen/qwen3-14b");
+          if (typeof e === "string" && e.startsWith("https://") && /14b/i.test(m) && !seen.has(hostOf(e))) { seen.add(hostOf(e)); targets.push({ endpoint: e.replace(/\/+$/, ""), model: m.toLowerCase(), miner: "" }); added++; }
+          for (const v of Object.values(o)) walk(v);
+        };
+        walk(j);
+        console.log("feed " + hostOf(url) + ": " + added + " new miner(s)");
+      } catch (e) { console.log("feed " + hostOf(url) + " failed: " + short(e && e.message ? e.message : e, 100)); }
+    }
+  }
+  const prefer = AUTO && !resumeOnly`],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
