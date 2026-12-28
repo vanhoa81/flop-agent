@@ -196,3 +196,10 @@ try {
   if (n) writeFileSync(f, src.replace(/\b(120_000|120000|12e4)\b/g, "600000"));
   console.log(n ? `SDK wait raised to 600s (${n} place(s))` : "SDK wait NOT changed: 120s value not found");
 } catch (e) { console.log("SDK wait NOT changed: " + e.message); }
+// phiên 2 cùng ví, sổ và checkpoint riêng
+patch("multi.mjs", [
+  ['const CKPT_FILE = ".multi-checkpoint.json";',
+   'const CKPT_FILE = env.CHILD ? ".multi-checkpoint-b.json" : ".multi-checkpoint.json";'],
+  ['SKIP_HOST: host } });',
+   'SKIP_HOST: host, HOME: process.cwd() + "/.flop-journal-b/home", MULTI_HUNT_SEC: "1800" } });'],
+]);
