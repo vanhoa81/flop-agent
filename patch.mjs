@@ -1,221 +1,291 @@
-// Sửa spend.mjs và multi.mjs ngay trong job (sau checkout). Không tìm thấy đúng chỗ thì dừng, chưa tiêu gì.
+// FLOP Testnet agent faucet claim, following the official guide
+// https://flop.network/llms.txt ("Get Testnet FLOP").
+import { Keyring } from "@polkadot/keyring";
+import { cryptoWaitReady, mnemonicValidate } from "@polkadot/util-crypto";
+import { stringToU8a, u8aToHex } from "@polkadot/util";
 import { readFileSync, writeFileSync } from "node:fs";
-function patch(file, edits) {
-  let s = readFileSync(file, "utf8");
-  for (const [find, repl] of edits) {
-    if (s.split(find).length !== 2) { console.error(`PATCH STOP: ${file}: không khớp đúng 1 chỗ: ${find}`); process.exit(1); }
-    s = s.replace(find, () => repl);
-  }
-  writeFileSync(file, s);
-  console.log(`patched ${file}`);
-}
 
-const GAS_CHECK = `{
-        // chỉ recover khi escrow lớn hơn phí gas; kiểm tra TRƯỚC khi chờ chain
-        const gas = (await a.tx.computeChannel[call](id).paymentInfo(pair)).partialFee.toBigInt();
-        const j = ch.unwrap().toJSON();
-        const keys = Object.keys(j || {});
-        const key = keys.find((k) => /^escrow/i.test(k)) || keys.find((k) => /escrow|locked|deposit/i.test(k));
-        let held = null;
-        try { if (key) held = BigInt(j[key]); } catch {}
-        if (held === null || held <= gas) {
-          console.log(held === null
-            ? \`SKIP REFUND \${id}: cannot read the escrow (fields: \${keys.join(",")})\`
-            : \`SKIP REFUND \${id}: escrow \${fmt(held)} FLOP is not above the gas \${fmt(gas)} FLOP\`);
-          await a.disconnect();
-          return "uneconomic";
-        }
-      }
-      `;
+const GENESIS = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800";
+const FAUCET = "https://faucet.flop.network";
+const RPC = "https://testnet.flop.network/";
+const SEND = process.env.SEND === "true";
+const HEADERS = { "user-agent": "flop-testnet-agent/1.0", accept: "application/json" };
 
-patch("spend.mjs", [
-  ["if (deadline && bestNum <= deadline + 2) {", GAS_CHECK + "if (deadline && bestNum <= deadline + 2) {"],
-  ["dropPending(p.cid);\n    if (r === \"failed\")", "dropPending(p.cid);\n    if (r === \"uneconomic\") continue;\n    if (r === \"failed\")"],
-  ["if (r === \"failed\" || r === \"pending\") {", "if (r === \"uneconomic\") continue;\n        if (r === \"failed\" || r === \"pending\") {"],
-  // chế độ nhiều lượt: bỏ miner hay bị hoàn tiền / quá hạn (dưới 80% phiên được trả, hoặc hơn 2 lỗi trong 10 phiên gần nhất)
-  ["const out = list.slice(0, 30).map(",
-   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 150).map("],
-]);
+// ---- Claim memory: claims of the last 24 hours, the unfinished claim, and when the faucet allows the next one ----
+const MEMORY_FILE = ".claim-memory.json";
+const DAY_LIMIT = Number(process.env.CLAIM_DAY_LIMIT || 1000); // FLOP per rolling 24 hours
+const DAY_MS = 24 * 3600 * 1000;
+// How long an unfinished claim keeps its nonce (community reports show payment after more than 24 hours).
+const PENDING_MS = Number(process.env.CLAIM_PENDING_HOURS || 72) * 3600 * 1000;
 
-patch("multi.mjs", [
-  ["status: debited > 0n ? \"cost\" : \"skip\"", "status: opens > 0 ? \"cost\" : \"skip\""],
-  ["console.log(\"two sessions in a row cost money without a settled result: stopping this pass\");",
-   "console.log(\"BOTH SESSIONS FAILED\");"],
-  // miner bận: chờ 60 giây rồi thử lại NGAY TRONG lần chạy này (tối đa khoảng 10 lần), hết thì đóng channel để chốt các lượt đã verify
-  ["if (kind === \"deadline\" && deadlineHits < 2) {",
-   "if (/gpu_busy|bare open/i.test(msg) && done > 0 && tries <= 3) { console.log(`turn ${i + 1}: miner busy, waiting 60s`); await sleep(60000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
-  // SDK không nối lại được channel ở lần chạy mới: không resume nữa, channel cũ để hoàn tiền theo timeout
-  ["const ckptAlive = (c) => !!c &&", "const ckptAlive = (c) => false && !!c &&"],
-  // PREFER_MINERS: địa chỉ https của miner ruột, luôn thử trước (cách nhau bằng dấu cách hoặc dấu phẩy)
-  ["const entries = targets.map((t) => ({ t, dead: false, fails: 0 })).sort((x, y) => speedOf(x.t) - speedOf(y.t));",
-   `const prefer = AUTO && !resumeOnly ? [...new Set(String(env.PREFER_MINERS || "").split(/[\\s,]+/).map((u) => u.replace(/\\/+$/, "")).filter((u) => u.startsWith("https://")))] : [];
-  const favs = prefer.map((u) => ({ endpoint: u, model: (targets.find((t) => hostOf(t.endpoint) === hostOf(u)) || {}).model || MODEL_ENV || "qwen/qwen3-14b", miner: "" }));
-  const others = targets.filter((t) => !favs.some((f) => hostOf(f.endpoint) === hostOf(t.endpoint))).sort((x, y) => speedOf(x) - speedOf(y));
-  const entries = [...favs, ...others].map((t) => ({ t, dead: false, fails: 0 }));`],
-  // RPC chậm (finalized head cũ) là lỗi máy chủ blockchain: chờ 15 giây rồi thử lại, và không né miner vì lỗi này
-  ["if (kind === \"deadline\" && deadlineHits < 2) {",
-   "if (/finalized head is/i.test(msg) && tries <= 12) { console.log(`turn ${i + 1}: RPC is behind, waiting 15s`); if (done === 0) opens = 0; await sleep(15000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
-  ["if (!resuming && known.badUntil && known.badUntil > Date.now())", "if (!resuming && known.badUntil && known.badUntil > Date.now() && !/finalized head/i.test(known.badWhy || \"\"))"],
-  // miner nhận việc mà không chốt channel: né 72 giờ
-  ["badUntil: Date.now() + BAD_HOURS * 3600e3, badWhy: \"channel not settled\"", "badUntil: Date.now() + 72 * 3600e3, badWhy: \"channel not settled\""],
-  // mất kết nối khi đang chờ hạn mức: chờ nối lại rồi kiểm tra tiếp, không bỏ qua
-  ["const first = await session.rt.channel(lv.channelId);",
-   "let first; for (let k = 0; ; k++) { try { first = await session.rt.channel(lv.channelId); break; } catch (e) { if (k >= 60) throw e; await sleep(10000); } }"],
-  ["const r = await session.rt.channel(lv.channelId);",
-   "let r; try { r = await session.rt.channel(lv.channelId); } catch (e) { await sleep(10000); continue; }"],
-  // đóng channel thất bại vì mất kết nối: nối lại rồi đóng lại
-  ["rep = await guard(session.close());",
-   "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 40 || (k >= 5 && classify(e && e.message ? e.message : e) !== \"connectivity\")) throw e; console.log(\"close failed, trying again in 20s\"); await sleep(20000); } }"],
-  // bỏ RPC OnFinality (chặn "Too Many Requests"), và coi lỗi đó là lỗi kết nối để thử lại
-  ["wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com", "wss://flop-testnet-rpc.publicnode.com,wss://flop-testnet-rpc.rubynodes.io,wss://flop-test.corenodehq.xyz,wss://flop.rpc.testnet.cumulo.me,wss://testnet.flop.network"],
-  ["429)\\b|fetch failed", "429)\\b|Too Many Requests|fetch failed"],
-  // không tạm dừng nữa: nối lại rồi đóng channel để chốt các lượt đã verify
-  ["const guard = (p) => Promise.race(", "const guard = (p) => live.settling ? p : Promise.race("],
-  ["if (live.gaveUp && done > 0 && done < TURNS) return pause(live.why || stopWhy);",
-   "if (live.gaveUp && done > 0) { console.log(\"no more turns: reconnecting, then settling the verified ones\"); live.settling = true; live.gaveUp = false; live.outageSince = null; await waitConnected(api, 600000); }"],
-  // RPC chậm thì channel chưa hề mở: không tính là phiên tốn tiền (không gây BOTH SESSIONS FAILED)
-  ["status: opens > 0 ? \"cost\" : \"skip\"", "status: opens > 0 && !/finalized head is/i.test(stopWhy) ? \"cost\" : \"skip\""],
-  // thử từng RPC trước khi dùng: đúng mạng Testnet, trả lời trong 6 giây, không trễ quá 6 block so với máy mới nhất
-  ["async function connectApi() {", `async function probeRpc(url) {
-  return new Promise((res) => {
-    let ws, head = null, done = false;
-    const end = (n) => { if (done) return; done = true; clearTimeout(t); try { ws.close(); } catch {} res({ url, n }); };
-    const t = setTimeout(() => end(null), 6000);
-    const ask = (id, method, params = []) => ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-    try { ws = new WebSocket(url); } catch { return end(null); }
-    ws.onopen = () => ask(1, "chain_getBlockHash", [0]);
-    ws.onerror = () => end(null);
-    ws.onclose = () => end(null);
-    ws.onmessage = (ev) => {
-      try {
-        const m = JSON.parse(String(ev.data));
-        if (m.id === 1) { if (m.result !== "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800") return end(null); ask(2, "chain_getFinalizedHead"); }
-        else if (m.id === 2) ask(3, "chain_getHeader", [m.result]);
-        else if (m.id === 3) end(Number(m.result.number));
-      } catch { end(null); }
-    };
-  });
-}
-async function pickRpcs() {
-  if (typeof WebSocket !== "function") return;
-  const r = await Promise.all(RPC_LIST.map(probeRpc));
-  const max = Math.max(0, ...r.map((x) => x.n || 0));
-  for (const x of r) console.log("RPC " + hostOf(x.url) + ": " + (x.n === null ? "no good answer" : (max - x.n) + " block(s) behind"));
-  const good = r.filter((x) => x.n !== null && max - x.n <= 6).map((x) => x.url);
-  if (good.length) RPC_LIST.splice(0, RPC_LIST.length, ...good);
-}
-async function connectApi() {
-  await pickRpcs();`],
-  // MIN_OFFER_FLOP: bỏ qua miner có escrow tối thiểu thấp hơn mức này
-  ["if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {",
-   "if (!resuming && offer && num(env.MIN_OFFER_FLOP, 0) > 0 && offer.minEscrow < flopToPlanck(num(env.MIN_OFFER_FLOP, 0))) return skip(`its minimum escrow ${fmtFlop(offer.minEscrow)} FLOP is below MIN_OFFER_FLOP`);\n  if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {"],
-  // trước khi mở: chỉ mở khi block đã xác nhận (finalized) theo kịp block mới nhất; chưa mất phí
-  ["if (/open/i.test(String(kind))) {",
-   "if (/open/i.test(String(kind))) {\n        for (let k = 0; ; k++) {\n          const best = (await api.rpc.chain.getHeader()).number.toNumber();\n          const fin = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();\n          console.log(`finality gap: ${best - fin} block(s)`);\n          if (best - fin <= 6) break;\n          if (k >= 30) throw new Error(\"the finalized head is lagging; not opening now\");\n          await sleep(10000);\n        }"],
-  // block đang đầy: kèm tip cho giao dịch computeChannel (mặc định 0.06 FLOP, đổi bằng biến TIP_FLOP, 0 = tắt)
-  ["const api = await connectApi();",
-   "const api = await connectApi();\n  {\n    const tipF = env.TIP_FLOP ? Number(env.TIP_FLOP) : 0.06;\n    const proto = Object.getPrototypeOf(api.tx.system.remark(\"0x\"));\n    const orig = proto.signAsync;\n    if (tipF > 0 && tipF <= 0.5 && typeof orig === \"function\") {\n      proto.signAsync = async function (acc, opts) {\n        if (this.method && this.method.method === \"openChannelWithProfiledOffer\") await checkOfferNonce(api, this);\n        if (this.method && this.method.section === \"computeChannel\") {\n          console.log(`tip ${tipF} FLOP added to computeChannel.${this.method.method}`);\n          opts = { ...(opts || {}), tip: flopToPlanck(tipF) };\n        }\n        return orig.call(this, acc, opts);\n      };\n      console.log(\"tip hook ready\");\n    } else console.log(\"tip hook NOT installed\");\n  }"],
-  // kiểm tra offer đã bị dùng chưa NGAY TRƯỚC KHI KÝ (block mới nhất + hàng chờ); đã dùng thì dừng, chưa mất phí
-  ["async function main() {", String.raw`function deepFind(o, re) {
-  if (!o || typeof o !== "object") return undefined;
-  for (const [k, v] of Object.entries(o)) if (re.test(k) && v !== null && typeof v !== "object") return v;
-  for (const v of Object.values(o)) { const x = deepFind(v, re); if (x !== undefined) return x; }
-  return undefined;
-}
-const offerKey = (ext) => { const j = ext.method.toHuman ? ext.method.toHuman().args : null; const k = ext.method.toJSON ? ext.method.toJSON().args : null; return { miner: deepFind(k, /^miner$/i) ?? deepFind(j, /^miner$/i), nonce: deepFind(k, /^(offer_?)?nonce$/i), args: k }; };
-async function checkOfferNonce(api, ext) {
-  let key, used = false, pending = false;
+function loadMemory(now = Date.now()) {
   try {
-    key = offerKey(ext);
-    if (key.miner === undefined || key.nonce === undefined) { console.log("offer check skipped: fields not found: " + jsonSafe(key.args).slice(0, 300)); return; }
-    const v = await api.query.computeChannel.usedOfferNonces(key.miner, key.nonce);
-    used = v.isSome !== undefined ? v.isSome : v.toJSON() === true;
-  } catch (e) { console.log("offer check skipped: " + short(e && e.message ? e.message : e, 160)); return; }
-  try {
-    for (const p of await api.rpc.author.pendingExtrinsics()) {
-      if (p.method.method !== "openChannelWithProfiledOffer") continue;
-      const o = offerKey(p);
-      if (String(o.miner) === String(key.miner) && String(o.nonce) === String(key.nonce)) pending = true;
-    }
-  } catch {}
-  console.log("offer check: nonce " + (used ? "ALREADY USED" : pending ? "ALREADY IN THE QUEUE" : "free"));
-  if (used || pending) throw new Error("offer nonce already taken; nothing sent");
-  const expiry = Number(String(deepFind(key.args, /^expiry$/i) ?? "").replace(/,/g, ""));
-  if (expiry > 0) {
-    const left = expiry - (await api.rpc.chain.getHeader()).number.toNumber();
-    const need = Number(process.env.MIN_OFFER_BLOCKS || 60);
-    console.log("offer expires in " + left + " blocks (need " + need + ")");
-    if (left < need) throw new Error("offer expires too soon; nothing sent");
+    const m = JSON.parse(readFileSync(MEMORY_FILE, "utf8"));
+    const claims = Array.isArray(m.claims) ? m.claims.filter((c) => now - Number(c.t) < DAY_MS && Number(c.flop) > 0) : [];
+    const p = m.pending;
+    const pending = p && p.nonce && now - Number(p.t) < PENDING_MS
+      ? { nonce: String(p.nonce), t: Number(p.t), receipt: p.receipt ? String(p.receipt) : undefined }
+      : undefined;
+    return { resumeAt: Number(m.resumeAt) || 0, reason: String(m.reason || ""), claims, pending };
+  } catch {
+    return { resumeAt: 0, reason: "", claims: [] };
   }
 }
-async function main() {`],
-  ["!/finalized head is/i.test(stopWhy)", "!/finalized head is|nothing sent/i.test(stopWhy)"],
-  // miner khoá chữ ký (fenced) khi đã có lượt verify: không thử lại, đóng ngay lúc channel còn sống
-  ["if (kind === \"connectivity\") {",
-   "if (/fenced|gpu_busy/i.test(msg) && done > 0) { stopWhy = \"miner busy or fenced\"; console.log(`turn ${i + 1}: miner busy or fenced, closing now to settle ${done} turn(s)`); break; }\n        if (kind === \"connectivity\") {"],
-  // sau khi đóng mà chưa settled: chỉ theo dõi thêm tối đa 10 phút, không chờ hết window
-  ["settled = await waitSettled(api, lastChannel, live);", "settled = await Promise.race([waitSettled(api, lastChannel, live), sleep(600000).then(() => false)]);"],
-  // không in lại các channel đã đóng, chỉ in channel còn kẹt
-  ["noteChannel(cid);", "if (/closed|settled/i.test(String(c.state || \"\"))) continue;\n      noteChannel(cid);"],
-  // nhớ các channel kẹt từ trước, để không tính vào phiên này
-  ["report(\"journal on start\", r0);", "session.__old = new Set((r0.channels || []).map((c) => String(c.channel || c.channelId || c.id))); report(\"journal on start\", r0);"],
-  // chỉ tính là phiên tốn tiền khi có channel MỚI bị kẹt (chưa đóng)
-  ["status: opens > 0 && !/finalized head is|nothing sent/i.test(stopWhy) ? \"cost\" : \"skip\"",
-   "status: /computeChannel\\./.test(stopWhy) || (closeFailed && lastChannel) || ((rep && rep.channels) || []).some((c) => !/closed|settled/i.test(String(c.state || \"\")) && !(session.__old && session.__old.has(String(c.channel || c.channelId || c.id)))) ? \"cost\" : \"skip\""],
-  // PARALLEL=1: khi phiên đầu bắt đầu chờ chốt, mở thêm MỘT phiên thứ hai (miner khác, sổ ghi riêng)
-  ["import { homedir } from \"node:os\";", "import { homedir } from \"node:os\";\nimport { spawn } from \"node:child_process\";\nlet childDone = null;"],
-  ["mkdirSync(\".flop-journal\", { recursive: true, mode: 0o700 });", "mkdirSync(env.JOURNAL_DIR || \".flop-journal\", { recursive: true, mode: 0o700 });"],
-  ["new cc.FileSpendJournal(\".flop-journal\",", "new cc.FileSpendJournal(env.JOURNAL_DIR || \".flop-journal\","],
-  ["async function attempt(ctx, t) {", "async function attempt(ctx, t) {\n  if (env.SKIP_HOST && hostOf(t.endpoint) === env.SKIP_HOST) return { status: \"skip\", transient: false };"],
-  ["let ck = loadCkpt();", "let ck = env.CHILD ? null : loadCkpt();"],
-  ["if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);",
-   "if (env.PARALLEL === \"1\" && !env.CHILD && !childDone && done > 0 && !live.gaveUp) {\n    console.log(\"PARALLEL: starting a second session while this one waits\");\n    const p = spawn(process.execPath, [\"multi.mjs\"], { stdio: \"inherit\", env: { ...env, CHILD: \"1\", JOURNAL_DIR: \".flop-journal-b\", SKIP_HOST: host } });\n    childDone = new Promise((r) => { p.on(\"exit\", r); p.on(\"error\", r); });\n  }\n  if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);"],
-  ["main().then(() => process.exit(0))", "main().then(async () => { await childDone; process.exit(0); })"],
-  // thêm miner từ các danh sách cộng đồng (chỉ lấy địa chỉ; miner vẫn được kiểm tra bằng chính bằng chứng của nó)
-  ["const prefer = AUTO && !resumeOnly", String.raw`if (AUTO && !resumeOnly) {
-    const feeds = String(env.MINER_FEEDS || "https://flop-miner-doctor.vercel.app/api/v1/pick?limit=100 https://feed.chaindeai.org/api/pick?model=qwen/qwen3-14b").split(/\s+/).filter(Boolean);
-    const seen = new Set(targets.map((t) => hostOf(t.endpoint)));
-    for (const url of feeds) {
-      let added = 0;
-      try {
-        const j = await (await fetch(url, { signal: AbortSignal.timeout(20000) })).json();
-        const walk = (o) => {
-          if (!o || typeof o !== "object") return;
-          const e = o.endpoint, m = String(o.model || (o.offer && o.offer.model) || "qwen/qwen3-14b");
-          if (typeof e === "string" && e.startsWith("https://") && /14b/i.test(m) && !seen.has(hostOf(e))) { seen.add(hostOf(e)); targets.push({ endpoint: e.replace(/\/+$/, ""), model: m.toLowerCase(), miner: "" }); added++; }
-          for (const v of Object.values(o)) walk(v);
-        };
-        walk(j);
-        console.log("feed " + hostOf(url) + ": " + added + " new miner(s)");
-      } catch (e) { console.log("feed " + hostOf(url) + " failed: " + short(e && e.message ? e.message : e, 100)); }
+function saveMemory(m) {
+  try { writeFileSync(MEMORY_FILE, JSON.stringify(m)); } catch (e) { console.log("WARNING: claim memory not saved:", String(e.message)); }
+}
+
+// The amount of a successful claim, read from whichever field of the answer holds it (the format is not published).
+function grantedFlop(o, depth = 0) {
+  if (!o || typeof o !== "object" || depth > 3) return null;
+  for (const [k, v] of Object.entries(o)) {
+    if (!/flop|amount/i.test(k) || /fee|cap|limit|remain|balance|retry|nonce|min|max/i.test(k)) continue;
+    if ((typeof v === "number" || typeof v === "string") && /^\d+(\.\d+)?$/.test(String(v))) {
+      let n = Number(v);
+      if (n > 1e12) n /= 1e18; // an amount in the smallest unit
+      if (n > 0 && n <= 1e6) return { flop: n, field: k };
     }
   }
-  const prefer = AUTO && !resumeOnly`],
-  // ngừng theo dõi channel sau 10 phút (trước đây vòng lặp vẫn chạy ngầm và in lỗi WebSocket)
-  ["const raw = await api.query.computeChannel.channels(channelId);", "live.watch0 = live.watch0 || Date.now(); if (Date.now() - live.watch0 > 600000) return false;\n      const raw = await api.query.computeChannel.channels(channelId);"],
-  // số lượt tự chỉnh theo window của miner (AUTO_TURNS=0 để dùng MULTI_TURNS như cũ)
-  ["const TURNS = Math.min(40,", "let TURNS = Math.min(40,"],
-  ["if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {",
-   "if (!resuming && offer && env.AUTO_TURNS !== \"0\") {\n    const w = offer.maxDuration > 0 ? Math.min(offer.maxDuration, WINDOW_SEC) : WINDOW_SEC;\n    TURNS = w >= 5600 ? 16 : w >= 4800 ? 14 : w >= 3600 ? 12 : w >= 2400 ? 10 : w >= 1800 ? 8 : 6;\n    if (offer.maxTurns > 0) TURNS = Math.min(TURNS, offer.maxTurns);\n    console.log(`window ${w}s: ${TURNS} turns`);\n  }\n  if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {"],
-  // chốt an toàn: ngừng gửi khi thêm một lượt nữa sẽ vượt mức channel chốt kịp trong 80% window
-  ["saveCkpt({ stamp, host,",
-   "let full = false;\n    try {\n      const ch = (await session.rt.channel(lastChannel)).channel;\n      const cap = ch.snapshotCap < ch.currentCap ? ch.snapshotCap : ch.currentCap;\n      full = done < TURNS && cap > 0n && gn > 0n && (sumGn + gn + cap - 1n) / cap > (ch.maxDuration * 80n) / 100n;\n    } catch {}\n    if (full) { stopWhy = \"finish: window full\"; console.log(`stopping at ${done} turns: one more could not be settled inside the window`); break; }\n    saveCkpt({ stamp, host,"],
-]);
+  for (const v of Object.values(o)) {
+    const x = grantedFlop(v, depth + 1);
+    if (x) return x;
+  }
+  return null;
+}
 
-// SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
-try {
-  const dir = "node_modules/@flop-labs/sdk";
-  console.log("SDK version: " + JSON.parse(readFileSync(dir + "/package.json", "utf8")).version);
-  const f = dir + "/dist/watch-transaction.js";
-  const src = readFileSync(f, "utf8");
-  const n = (src.match(/\b(120_000|120000|12e4)\b/g) || []).length;
-  if (n) writeFileSync(f, src.replace(/\b(120_000|120000|12e4)\b/g, "600000"));
-  console.log(n ? `SDK wait raised to 600s (${n} place(s))` : "SDK wait NOT changed: 120s value not found");
-} catch (e) { console.log("SDK wait NOT changed: " + e.message); }
-// phiên 2 cùng ví, sổ và checkpoint riêng
-patch("multi.mjs", [
-  ['const CKPT_FILE = ".multi-checkpoint.json";',
-   'const CKPT_FILE = env.CHILD ? ".multi-checkpoint-b.json" : ".multi-checkpoint.json";'],
-  ['SKIP_HOST: host } });',
-   'SKIP_HOST: host, HOME: process.cwd() + "/.flop-journal-b/home", MULTI_HUNT_SEC: "1800" } });'],
-]);
+// After a successful claim: the claim is finished (pending is cleared), add it to the 24-hour list.
+function recordSuccess(memory, answer, now = Date.now()) {
+  const done = { ...memory, pending: undefined, resumeAt: 0, reason: "" };
+  const g = grantedFlop(answer);
+  if (!g) return { memory: done, note: "the answer has no amount field, so the daily total is not counted" };
+  const claims = [...memory.claims, { t: now, flop: g.flop }];
+  const total = claims.reduce((a, c) => a + c.flop, 0);
+  let resumeAt = 0;
+  let reason = "";
+  if (total >= DAY_LIMIT) {
+    let sum = total;
+    for (const c of [...claims].sort((a, b) => a.t - b.t)) {
+      sum -= c.flop;
+      resumeAt = c.t + DAY_MS;
+      if (sum < DAY_LIMIT) break;
+    }
+    reason = `claimed ${total.toFixed(2)} FLOP in 24 hours, daily limit ${DAY_LIMIT} FLOP`;
+  }
+  return { memory: { ...done, resumeAt, reason, claims }, note: `claimed ${g.flop} FLOP (field ${g.field}); ${total.toFixed(2)} FLOP in the last 24 hours of ${DAY_LIMIT}` };
+}
+
+// After a refusal: remember a long wait the faucet names.
+function recordRefusal(memory, answer, now = Date.now()) {
+  const a = answer || {};
+  const d = a.details || {};
+  let until = 0;
+  const reason = String(a.reason || a.error || "");
+  for (const t of [Date.parse(d.nextEligibleAt || ""), Date.parse(d.nextFreeAt || "")]) {
+    if (!Number.isNaN(t)) until = Math.max(until, t);
+  }
+  const ra = Number(a.retryAfterSeconds);
+  if (ra > 0) until = Math.max(until, now + ra * 1000);
+  const long = /daily_cap/i.test(reason) || (until - now) >= 10 * 60 * 1000;
+  if (long && until > now) return { ...memory, resumeAt: until, reason: `the faucet said to wait (${reason || "refusal"})` };
+  return memory;
+}
+
+// Only these answers end a claim without payment. A bare 502/503 page from the gateway says nothing about the claim.
+const isFinalFailure = (r) =>
+  !!r.json && /transfer_failed|nonce_reused|agent_spend_missing|claim_invalid/i.test(
+    [r.json.reason, r.json.code, r.json.status, r.json.error].map((x) => String(x || "")).join(" "));
+const isPaid = (r) => r.status >= 200 && r.status < 300 && r.status !== 202;
+
+const isBusy = (r) =>
+  (r.status === 503 || r.status === 429) && r.json &&
+  (r.json.reason === "faucet_busy" || r.json.action === "retry_later") && !/daily_cap/i.test(String(r.json.reason || ""));
+
+async function sendWithBusyRetry(post, budgetMs, sleepFn, log, rnd = Math.random) {
+  const end = Date.now() + budgetMs;
+  let r = await post();
+  let n = 0;
+  while (isBusy(r) && Date.now() < end) {
+    const wait = Math.min(Math.max(Number(r.json.retryAfterSeconds) || 20, 5), 120) + Math.floor(rnd() * 5);
+    n++;
+    log(`BUSY: the faucet answered ${r.json.reason || "busy"}; waiting ${wait}s, then the same request is sent again (try ${n + 1})`);
+    await sleepFn(wait * 1000);
+    r = await post();
+  }
+  if (isBusy(r)) log("CLAIM BUSY BUDGET SPENT: the faucet stayed busy; the next run will try again");
+  return r;
+}
+
+// Ask the status endpoint until the answer is final or the time is up. A gateway 502 is NOT final.
+async function pollReceipt(fetchStatus, budgetMs, sleepFn, log) {
+  const end = Date.now() + budgetMs;
+  let n = 0;
+  for (;;) {
+    let r;
+    try { r = await fetchStatus(); } catch (e) { r = { status: 0, json: null, text: String(e.message) }; }
+    n++;
+    if (isPaid(r) || isFinalFailure(r)) return { done: true, r };
+    if (r.status >= 400 && r.status < 500 && r.status !== 429) return { done: false, rejected: true, r };
+    if (Date.now() >= end) return { done: false, r };
+    const w = Math.min(Math.max(Number(r.retryAfter) || Number(r.json && r.json.retryAfterSeconds) || 10, 5), 60);
+    log(`WAITING: the transfer is not final yet (status check ${n}: ${r.status}); asking again in ${w}s`);
+    await sleepFn(w * 1000);
+  }
+}
+
+function stop(msg) {
+  console.error("STOP: " + msg);
+  process.exit(1);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function getJson(url, body, extra = {}) {
+  const opts = body
+    ? { method: "POST", headers: { ...HEADERS, "content-type": "application/json", ...extra }, body: JSON.stringify(body) }
+    : { headers: { ...HEADERS, ...extra } };
+  let res, text;
+  try {
+    res = await fetch(url, { ...opts, signal: AbortSignal.timeout(60000) });
+    text = await res.text();
+  } catch (e) {
+    throw new Error(`fetch failed: ${String(e && e.message ? e.message : e)}`);
+  }
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  return { status: res.status, json, text, retryAfter: res.headers.get("retry-after") };
+}
+
+async function checkJson(url, body, label, soft = false, tries = 3) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    let r;
+    try { r = await getJson(url, body); } catch (e) { r = { status: 0, json: null, text: String(e && e.message ? e.message : e) }; }
+    last = r;
+    const temporary = r.status === 0 || r.status === 429 || r.status >= 500 || !r.json;
+    if (!temporary) return r;
+    const wait = Math.min(Math.max(Number(r.json && r.json.retry_after) || 0, 30), 120) * (i + 1);
+    console.log(`${label}: temporary problem (HTTP ${r.status}): ${String(r.text).slice(0, 120).replace(/\s+/g, " ")}`);
+    if (i < tries - 1) {
+      console.log(`${label}: waiting ${wait}s before try ${i + 2} of ${tries}`);
+      await sleep(wait * 1000);
+    }
+  }
+  if (soft) {
+    console.log(`${label} is temporarily unavailable (HTTP ${last.status}); this check is skipped`);
+    return null;
+  }
+  stop(`${label} is temporarily unavailable (HTTP ${last.status}); this is not a network mismatch, the next run will try again`);
+}
+
+// Print the final answer, update the memory, set the exit code.
+function finish(r) {
+  const shown = r.json ? JSON.stringify(r.json, (k, v) => (k === "receipt" ? "<hidden>" : v), 2) : r.text.slice(0, 500);
+  console.log("HTTP", r.status);
+  console.log(shown);
+  if (isPaid(r)) {
+    const out = recordSuccess(loadMemory(), r.json);
+    saveMemory(out.memory);
+    console.log("CLAIM MEMORY:", out.note);
+    return;
+  }
+  const m = recordRefusal(loadMemory(), r.json);
+  if (isFinalFailure(r)) m.pending = undefined;
+  saveMemory(m);
+  if (m.resumeAt > Date.now()) console.log(`CLAIM MEMORY: resting until ${new Date(m.resumeAt).toISOString()} (${m.reason})`);
+  process.exitCode = 1;
+}
+
+const notFinal = () => {
+  console.log("CLAIM PENDING: not final yet. The next run repeats the same claim (same nonce).");
+  process.exitCode = 1;
+};
+
+async function main() {
+  const memory0 = loadMemory();
+  if (SEND && memory0.resumeAt > Date.now() && process.env.CLAIM_IGNORE_REST !== "true") {
+    console.log(`CLAIM RESTING until ${new Date(memory0.resumeAt).toISOString()} (${memory0.reason}); no request was sent`);
+    return;
+  }
+
+  const phrase = (process.env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
+  if (!phrase) stop("AGENT_WALLET_SEED is not set");
+  await cryptoWaitReady();
+  if (!mnemonicValidate(phrase)) stop("the secret is not a valid seed phrase");
+
+  const sleepMs = sleep;
+  const log = (m) => console.log(m);
+  const pollMs = Number(process.env.CLAIM_POLL_SEC || 240) * 1000;
+  const statusOf = (receipt) => () => getJson(`${FAUCET}/v1/testnet/agent-claims/status`, null, { authorization: `Bearer ${receipt}` });
+
+  // An accepted claim is checked by its receipt first: this does not need a place in the busy claim queue.
+  if (SEND && memory0.pending && memory0.pending.receipt) {
+    const p = await pollReceipt(statusOf(memory0.pending.receipt), 0, sleepMs, log);
+    if (p.done) return finish(p.r);
+    if (p.r.status === 202) return notFinal();
+    console.log(`NOTE: the receipt check answered ${p.r.status}; the same claim is sent again`);
+  }
+
+  const chain = (await checkJson(`${FAUCET}/chain`, null, "faucet /chain")).json;
+  if (chain.network !== "testnet" || chain.genesisHash !== GENESIS) {
+    stop(`faucet /chain is not Testnet (network=${String(chain.network)}, genesis=${String(chain.genesisHash)})`);
+  }
+  const rpcAnswer = await checkJson(RPC, { jsonrpc: "2.0", id: 1, method: "chain_getBlockHash", params: [0] }, "RPC chain_getBlockHash", true, 1);
+  if (rpcAnswer) {
+    const rpc = rpcAnswer.json;
+    if (rpc.error) stop(`RPC answered with an error, not a block hash: ${JSON.stringify(rpc.error).slice(0, 200)}`);
+    if (rpc.result !== GENESIS) stop(`RPC block 0 does not match the Testnet genesis (got ${String(rpc.result)})`);
+    console.log("RPC genesis check passed");
+  } else {
+    console.log("RPC genesis check skipped; relying on the genesis the faucet reports");
+  }
+  const limits = (await checkJson(`${FAUCET}/limits`, null, "faucet /limits")).json;
+  const fstat = limits.faucet && limits.faucet.status;
+  const strict = process.env.CLAIM_REQUIRE_OPEN === "true";
+  const lowButTry = fstat === "low_balance" && !strict;
+  if (limits.network === "testnet" && fstat && fstat !== "open") {
+    if (lowButTry) console.log("NOTE: the faucet status is low_balance; the claim is tried once");
+    else stop(`the faucet is not serving grants right now (status ${fstat}); the next run will try again`);
+  }
+  const ok = limits.network === "testnet" && (fstat === "open" || lowButTry)
+    && limits.faucet?.agent?.claimPath === "/v1/testnet/agent-claims";
+  if (!ok) stop("faucet /limits is not ready");
+  const claimGenesis = limits.claimService && limits.claimService.genesisHash;
+  if (claimGenesis && claimGenesis !== GENESIS) stop(`faucet /limits reports another genesis (${String(claimGenesis)})`);
+
+  const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
+  const address = pair.address;
+  const nonce = String(Date.now());
+  const nonceUsed = memory0.pending ? memory0.pending.nonce : nonce;
+  if (memory0.pending) console.log(`NOTE: repeating the unfinished claim (same nonce ${nonceUsed})`);
+  const useAsync = chain.asyncClaims === true && process.env.CLAIM_ASYNC !== "false";
+  const message = `flop-faucet-agent/v1|${GENESIS}|${address}|${nonceUsed}`;
+  console.log("Wallet address:", address);
+  console.log("Message to sign:", message);
+
+  if (!SEND) {
+    console.log("DRY RUN: nothing was signed or sent.");
+    return;
+  }
+
+  const signature = u8aToHex(pair.sign(stringToU8a(message)));
+  // Remember the nonce BEFORE sending, so a timeout, a 502 or a cancelled run does not lose it.
+  const t = memory0.pending ? memory0.pending.t : Date.now();
+  const keep = (receipt) => saveMemory({ ...loadMemory(), pending: { nonce: nonceUsed, t, receipt } });
+  keep(memory0.pending?.receipt);
+
+  const r = await sendWithBusyRetry(
+    () => getJson(`${FAUCET}/v1/testnet/agent-claims`, { address, nonce: nonceUsed, signature, ...(useAsync ? { async: true } : {}) }),
+    Number(process.env.CLAIM_BUSY_BUDGET_SEC || 420) * 1000,
+    sleepMs,
+    log,
+  );
+  if (r.status !== 202) return finish(r);
+  const receipt = r.json && r.json.receipt ? String(r.json.receipt) : undefined;
+  if (!receipt) return notFinal();
+  keep(receipt);
+  console.log("CLAIM ACCEPTED: the faucet reserved the grant (receipt hidden); waiting for the transfer");
+  const p = await pollReceipt(statusOf(receipt), pollMs, sleepMs, log);
+  return p.done ? finish(p.r) : notFinal();
+}
+
+main().catch((e) => stop(String(e && e.message ? e.message : e)));
